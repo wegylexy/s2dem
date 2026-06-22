@@ -1,0 +1,15 @@
+[package]
+name = "h3dem"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "h3dem"
+path = "src/main.rs"
+
+[dependencies]
+h3o = "0.6"
+tiff = "0.9"
+rayon = "1"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
