@@ -3,6 +3,10 @@ name = "h3dem"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "h3dem"
+path = "src/lib.rs"
+
 [[bin]]
 name = "h3dem"
 path = "src/main.rs"
@@ -13,3 +17,5 @@ tiff = "0.9"
 rayon = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+memmap2 = "0.9"
+lru = "0.12"

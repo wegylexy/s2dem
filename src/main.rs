@@ -1,5 +1,4 @@
-mod geoid;
-mod tile;
+use h3dem::{geoid, tile};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
