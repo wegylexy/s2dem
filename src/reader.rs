@@ -1,32 +1,26 @@
-//! Memory-mapped readers for `.h3dem` and `.h3g` files produced by this crate.
+//! Memory-mapped readers for `.h3g` (geoid) and `.h3dem` (DEM) files.
 //!
-//! # File format recap (24-byte little-endian header + u16 values)
+//! # File format
+//!
+//! All files share a 12-byte little-endian header followed by a flat u16 slot array:
 //!
 //! ```text
-//!  [0..4]   f32  value_offset   – add to (scale × raw) to get metres
-//!  [4..8]   f32  value_scale    – metres per u16 step
-//!  [8..16]  u64  parent_h3_id  – group cell id; 0 for geoid file
-//!  [16]     u8   child_res     – H3 resolution of stored cells
-//!  [17..20] u8×3 padding
-//!  [20..24] u32  value_count   – number of u16 values
-//!  [24..]   u16× values        – quantised elevations / undulations
+//!  [0..4]   f32  value_offset   metres; value = offset + scale × raw_u16
+//!                               (raw = 0 is sentinel for DEM files: ocean / no-fine-data)
+//!  [4..8]   f32  value_scale    metres per u16 step
+//!  [8]      u8   parent_res     0 for global files; GROUP_RES for fine group files
+//!  [9]      u8   child_res      H3 resolution of the stored cells
+//!  [10..12] u16  padding (zero)
+//!  [12..]   u16  slot array
 //! ```
 //!
-//! Reconstruction: `metres = offset + scale * raw_u16`
+//! # Slot indices
 //!
-//! # Lookup strategy
+//! - **Geoid / Coarse DEM** (global): `geoid_slot_index(cell, child_res)`
+//! - **Fine DEM group file**: `child_slot_index(fine_cell, group_res, fine_res)`
 //!
-//! Both readers build an in-memory `HashMap<u64, u32>` (H3 cell id → array
-//! index) once when a file is first opened.  After that, every lookup is:
-//!
-//! 1. Resolve lat/lng → `CellIndex` (H3 library, ~10 ns)
-//! 2. Hash lookup in the index map (O(1))
-//! 3. Read 2 bytes from the mmap (usually L1/L2 cache if recently accessed)
-//!
-//! `DemReader` adds an LRU cache of open group files so that the index maps
-//! for recently used groups stay warm without keeping *all* files mapped.
+//! See [`crate::index`] for the bit-extraction formulas.
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -37,234 +31,390 @@ use h3o::{CellIndex, LatLng, Resolution};
 use lru::LruCache;
 use memmap2::Mmap;
 
+use crate::index::{child_slot_index, dem_slot_count, geoid_slot_count, geoid_slot_index};
+
+// ---------------------------------------------------------------------------
+// Header
+// ---------------------------------------------------------------------------
+
+const HEADER_BYTES: usize = 12;
+
+struct Header {
+    value_offset: f32,
+    value_scale:  f32,
+    parent_res:   u8,
+    child_res:    u8,
+}
+
+fn parse_header(data: &[u8]) -> Header {
+    Header {
+        value_offset: f32::from_le_bytes(data[0..4].try_into().unwrap()),
+        value_scale:  f32::from_le_bytes(data[4..8].try_into().unwrap()),
+        parent_res:   data[8],
+        child_res:    data[9],
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-const HEADER_BYTES: usize = 24;
-
-struct Header {
-    value_offset: f32,
-    value_scale: f32,
-    child_res: Resolution,
-    value_count: u32,
+fn open_mmap(path: &Path) -> Result<Mmap> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    // SAFETY: file is read-only and held open for the lifetime of the Mmap.
+    let mmap = unsafe { Mmap::map(&file) }
+        .with_context(|| format!("mmap {}", path.display()))?;
+    #[cfg(unix)]
+    let _ = mmap.advise(memmap2::Advice::Random);
+    Ok(mmap)
 }
 
-fn parse_header(data: &[u8]) -> Header {
-    let value_offset = f32::from_le_bytes(data[0..4].try_into().unwrap());
-    let value_scale = f32::from_le_bytes(data[4..8].try_into().unwrap());
-    let child_res_u8 = data[16];
-    let value_count = u32::from_le_bytes(data[20..24].try_into().unwrap());
-    let child_res =
-        Resolution::try_from(child_res_u8).expect("corrupt file: invalid resolution byte");
-    Header { value_offset, value_scale, child_res, value_count }
-}
-
-/// Read a single quantised value at `index` and convert to metres.
-///
-/// This is the innermost hot path — inlined so the compiler can fold the
-/// constant HEADER_BYTES offset and keep offset/scale in registers across
-/// repeated calls to the same mmap.
+/// Decode a slot from a geoid file.  Raw = 0 is a valid geoid value.
 #[inline(always)]
-fn decode(mmap: &Mmap, offset: f32, scale: f32, index: usize) -> f32 {
-    let byte_off = HEADER_BYTES + index * 2;
+fn decode_geoid(mmap: &Mmap, offset: f32, scale: f32, slot: usize) -> f32 {
+    let byte_off = HEADER_BYTES + slot * 2;
     let raw = u16::from_le_bytes([mmap[byte_off], mmap[byte_off + 1]]);
     offset + scale * raw as f32
 }
 
-fn open_mmap(path: &Path) -> Result<Mmap> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    // SAFETY: the mapped file is read-only and not truncated while held.
-    let mmap =
-        unsafe { Mmap::map(&file) }.with_context(|| format!("mmap {}", path.display()))?;
-    // Individual cell lookups are random; hint the OS so it won't waste
-    // read-ahead I/O on sequential prefetch.
-    #[cfg(unix)]
-    let _ = mmap.advise(memmap2::Advice::Random);
-    Ok(mmap)
+/// Decode a slot from a DEM file.  Raw = 0 → `None` (ocean / no-fine-data sentinel).
+#[inline(always)]
+fn decode_dem(mmap: &Mmap, offset: f32, scale: f32, slot: usize) -> Option<f32> {
+    let byte_off = HEADER_BYTES + slot * 2;
+    let raw = u16::from_le_bytes([mmap[byte_off], mmap[byte_off + 1]]);
+    if raw == 0 { None } else { Some(offset + scale * raw as f32) }
+}
+
+// ---------------------------------------------------------------------------
+// Fine-group data (per GROUP_RES cell)
+// ---------------------------------------------------------------------------
+
+/// Memory-mapped fine DEM group file: one `.h3dem` file per GROUP_RES cell.
+struct FineGroup {
+    mmap:         Mmap,
+    value_offset: f32,
+    value_scale:  f32,
+    group_res:    u8,
+    fine_res:     u8,
+}
+
+impl FineGroup {
+    fn open(path: &Path) -> Result<Self> {
+        let mmap = open_mmap(path)?;
+        let hdr  = parse_header(&mmap);
+
+        let expected = HEADER_BYTES + dem_slot_count(hdr.parent_res, hdr.child_res) * 2;
+        anyhow::ensure!(
+            mmap.len() >= expected,
+            "fine DEM file {} truncated (expected ≥ {} bytes, got {})",
+            path.display(), expected, mmap.len()
+        );
+
+        Ok(FineGroup {
+            mmap,
+            value_offset: hdr.value_offset,
+            value_scale:  hdr.value_scale,
+            group_res:    hdr.parent_res,
+            fine_res:     hdr.child_res,
+        })
+    }
+
+    /// Elevation for `fine_cell`.  Returns `None` for ocean/no-fine-data (raw = 0)
+    /// or resolution mismatch.
+    #[inline]
+    fn get(&self, fine_cell: CellIndex) -> Option<f32> {
+        if u8::from(fine_cell.resolution()) != self.fine_res {
+            return None;
+        }
+        let slot = child_slot_index(u64::from(fine_cell), self.group_res, self.fine_res);
+        decode_dem(&self.mmap, self.value_offset, self.value_scale, slot)
+    }
 }
 
 // ---------------------------------------------------------------------------
 // DEM reader
 // ---------------------------------------------------------------------------
 
-/// Per-group-file state: a memory-mapped file and a pre-built cell index.
-struct GroupData {
-    mmap: Mmap,
-    value_offset: f32,
-    value_scale: f32,
-    /// H3 cell id (u64) → position in the values array.
-    index: HashMap<u64, u32>,
-}
-
-impl GroupData {
-    fn open(path: &Path, parent: CellIndex, child_res: Resolution) -> Result<Self> {
-        let mmap = open_mmap(path)?;
-        let hdr = parse_header(&mmap);
-
-        // Build the index by iterating children in the same order as the writer:
-        //   parent.children(child_res).enumerate()
-        // This is a one-time O(count) cost; subsequent lookups are O(1).
-        let mut index = HashMap::with_capacity(hdr.value_count as usize);
-        for (i, cell) in parent.children(child_res).enumerate() {
-            index.insert(u64::from(cell), i as u32);
-        }
-
-        Ok(GroupData { mmap, value_offset: hdr.value_offset, value_scale: hdr.value_scale, index })
-    }
-
-    #[inline]
-    fn get(&self, cell: CellIndex) -> Option<f32> {
-        let &idx = self.index.get(&u64::from(cell))?;
-        Some(decode(&self.mmap, self.value_offset, self.value_scale, idx as usize))
-    }
-}
-
-/// Memory-mapped reader for a directory of `.h3dem` group files.
+/// Tri-layer DEM reader: coarse (global mmap) + fine (per-group LRU cache).
 ///
-/// An LRU cache keeps the most-recently-used group files mapped and indexed
-/// so lookups within the same geographic area stay in L2/L3 cache.  The
-/// reader is `Send + Sync`; wrap in an `Arc` to share across threads.
+/// ## Lookup logic
 ///
-/// # Cache sizing
+/// 1. Convert (lat, lng) to the `fine_res` H3 cell.
+/// 2. Find its `group_res` parent.
+/// 3. If a fine group file exists for that parent: read the fine slot.
+///    - If slot == 0 (flat area): fall back to step 4.
+/// 4. Read the `coarse_res` cell from the global coarse file.
+///    - If slot == 0 there too: ocean → `None`.
 ///
-/// Each group file is very small (≈4–5 KB at the default resolutions), but
-/// the in-memory index adds ~20 KB of `HashMap` overhead per group.  A cache
-/// of 64 groups uses roughly 1.5 MB — increase if queries span many distinct
-/// geographic regions simultaneously.
+/// ## Resolution convention
+///
+/// - `coarse_res` < `fine_res`; `group_res` ≤ `coarse_res`.
+/// - The coarse file is named `dem-coarse-h3r{C}.h3dem` and lives in the
+///   same directory as the fine group files.
+///
+/// `DemReader` is `Send + Sync`; share via `Arc` across threads.
 pub struct DemReader {
-    dem_dir: PathBuf,
+    // Coarse global file (all cells at coarse_res, indexed by geoid_slot_index).
+    coarse_mmap:   Mmap,
+    coarse_offset: f32,
+    coarse_scale:  f32,
+    coarse_res:    Resolution,
+
+    // Fine group files (indexed by child_slot_index, one per group_res cell).
+    fine_dir:  PathBuf,
+    fine_res:  Resolution,
     group_res: Resolution,
-    child_res: Resolution,
-    cache: Mutex<LruCache<u64, Arc<GroupData>>>,
+    cache:     Mutex<LruCache<u64, Arc<FineGroup>>>,
 }
 
 impl DemReader {
-    /// Create a reader.
+    /// Open the coarse DEM file and prepare the fine-group directory.
     ///
-    /// * `dem_dir` – directory containing the `.h3dem` files.
-    /// * `group_res` – the `--group-resolution` used when the files were generated.
-    /// * `child_res` – the `--resolution` used when the files were generated.
-    /// * `cache_files` – max group files kept open simultaneously. 64 is a
-    ///   good default; raise for workloads spanning many distinct groups.
-    pub fn new(
-        dem_dir: impl AsRef<Path>,
+    /// * `coarse_path` — path to `dem-coarse-h3r{C}.h3dem`.
+    /// * `fine_dir` — directory containing fine `.h3dem` group files.
+    /// * `fine_res` — the `--fine-resolution` used when generating.
+    /// * `group_res` — the `--group-resolution` used when generating.
+    /// * `cache_files` — max open fine group files (64 is a good default).
+    pub fn open(
+        coarse_path: impl AsRef<Path>,
+        fine_dir: impl AsRef<Path>,
+        fine_res: Resolution,
         group_res: Resolution,
-        child_res: Resolution,
         cache_files: usize,
-    ) -> Self {
-        DemReader {
-            dem_dir: dem_dir.as_ref().to_owned(),
+    ) -> Result<Self> {
+        let coarse_path = coarse_path.as_ref();
+        let coarse_mmap = open_mmap(coarse_path)?;
+        let hdr = parse_header(&coarse_mmap);
+
+        let coarse_res = Resolution::try_from(hdr.child_res)
+            .map_err(|_| anyhow::anyhow!("corrupt coarse DEM file: invalid resolution byte"))?;
+
+        let expected = HEADER_BYTES + geoid_slot_count(hdr.child_res) * 2;
+        anyhow::ensure!(
+            coarse_mmap.len() >= expected,
+            "coarse DEM file {} truncated (expected ≥ {} bytes, got {})",
+            coarse_path.display(), expected, coarse_mmap.len()
+        );
+
+        Ok(DemReader {
+            coarse_offset: hdr.value_offset,
+            coarse_scale:  hdr.value_scale,
+            coarse_mmap,
+            coarse_res,
+            fine_dir: fine_dir.as_ref().to_owned(),
+            fine_res,
             group_res,
-            child_res,
             cache: Mutex::new(LruCache::new(
                 NonZeroUsize::new(cache_files.max(1)).unwrap(),
             )),
-        }
+        })
     }
 
-    /// Elevation in metres (ellipsoidal) for an H3 cell at `child_res`.
+    // -------------------------------------------------------------------------
+    // Primary lookups
+    // -------------------------------------------------------------------------
+
+    /// Peak elevation at (lat °, lng °).
     ///
-    /// Returns `None` for ocean / no-data cells — either the group file does
-    /// not exist (the group was entirely ocean) or the cell was unmapped.
-    pub fn elevation_at_cell(&self, cell: CellIndex) -> Result<Option<f32>> {
-        let parent = cell
-            .parent(self.group_res)
-            .ok_or_else(|| anyhow::anyhow!("cell resolution is coarser than group resolution"))?;
-        Ok(self.group_for(parent)?.and_then(|g| g.get(cell)))
-    }
-
-    /// Elevation in metres (ellipsoidal) for the H3 cell at `child_res`
-    /// that covers the given (lat, lng) in degrees.
+    /// Queries the fine layer first (higher accuracy); falls back to the coarse
+    /// layer if no fine data is available for that location.  Returns `None`
+    /// for ocean / no-data.
     pub fn elevation_at(&self, lat: f64, lng: f64) -> Result<Option<f32>> {
-        let ll = LatLng::new(lat, lng).context("invalid lat/lng")?;
-        let cell = ll.to_cell(self.child_res);
-        self.elevation_at_cell(cell)
+        let fine_cell = LatLng::new(lat, lng)
+            .context("invalid lat/lng")?
+            .to_cell(self.fine_res);
+        self.elevation_at_cell(fine_cell)
     }
 
-    /// Warm the cache for a geographic area before a burst of lookups.
+    /// Peak elevation for a cell at `fine_res`.
     ///
-    /// Pass an iterator of cells at *any* resolution ≥ `group_res`; their
-    /// enclosing group files are opened and indexed eagerly.  Duplicate
-    /// parents are deduplicated automatically via the LRU.
+    /// Fine layer is tried first; falls back to coarse if slot = 0 or no file.
+    pub fn elevation_at_cell(&self, fine_cell: CellIndex) -> Result<Option<f32>> {
+        // Fine lookup.
+        if let Some(group_parent) = fine_cell.parent(self.group_res) {
+            if let Some(fg) = self.fine_group_for(group_parent)? {
+                if let Some(val) = fg.get(fine_cell) {
+                    return Ok(Some(val));
+                }
+                // slot == 0: flat area, fall through to coarse.
+            }
+        }
+        // Coarse fallback.
+        let coarse_cell = fine_cell
+            .parent(self.coarse_res)
+            .ok_or_else(|| anyhow::anyhow!("fine_res ≤ coarse_res; check DemReader config"))?;
+        Ok(self.coarse_lookup(coarse_cell))
+    }
+
+    /// Elevation for a cell at **any** H3 resolution.
+    ///
+    /// | Query vs fine_res | Behaviour |
+    /// |---|---|
+    /// | Equal | [`elevation_at_cell`] |
+    /// | Finer | Snap to fine_res parent → [`elevation_at_cell`] |
+    /// | Coarser but ≥ coarse_res | Snap centre to fine_res → [`elevation_at_cell`] |
+    /// | Coarser than coarse_res | Snap centre to coarse_res → coarse-only lookup |
+    pub fn elevation_at_cell_any(&self, cell: CellIndex) -> Result<Option<f32>> {
+        let qr = cell.resolution();
+        let fr = self.fine_res;
+        let cr = self.coarse_res;
+
+        if qr == fr {
+            return self.elevation_at_cell(cell);
+        }
+        if qr > fr {
+            // Finer than fine_res: snap to fine_res parent.
+            let snapped = cell.parent(fr)
+                .ok_or_else(|| anyhow::anyhow!("resolution ordering error"))?;
+            return self.elevation_at_cell(snapped);
+        }
+        // Coarser than fine_res.
+        let ll: LatLng = cell.into();
+        if qr >= cr {
+            // Between coarse and fine: snap centre to fine_res.
+            let snapped = ll.to_cell(fr);
+            return self.elevation_at_cell(snapped);
+        }
+        // Coarser than coarse: snap centre to coarse_res.
+        let coarse_cell = ll.to_cell(cr);
+        Ok(self.coarse_lookup(coarse_cell))
+    }
+
+    // -------------------------------------------------------------------------
+    // Coarse-only lookups
+    // -------------------------------------------------------------------------
+
+    /// Peak elevation at (lat °, lng °) using the coarse layer only.
+    ///
+    /// Fast O(1) lookup; useful for LOS early-out where fine detail is not
+    /// needed.
+    pub fn coarse_elevation_at(&self, lat: f64, lng: f64) -> Result<Option<f32>> {
+        let cell = LatLng::new(lat, lng)
+            .context("invalid lat/lng")?
+            .to_cell(self.coarse_res);
+        Ok(self.coarse_lookup(cell))
+    }
+
+    // -------------------------------------------------------------------------
+    // Smooth / interpolated lookups
+    // -------------------------------------------------------------------------
+
+    /// Elevation at (lat °, lng °) with IDW smoothing over the k=1 ring of
+    /// coarse cells.
+    ///
+    /// Produces a smooth gradient across coarse cell boundaries.  Always uses
+    /// the coarse layer for consistency (mixing fine and coarse values in the
+    /// same IDW ring is semantically ambiguous).
+    pub fn elevation_at_smooth(&self, lat: f64, lng: f64) -> Result<Option<f32>> {
+        let center = LatLng::new(lat, lng)
+            .context("invalid lat/lng")?
+            .to_cell(self.coarse_res);
+        self.coarse_idw_k1(center, lat, lng)
+    }
+
+    /// Like [`elevation_at_cell_any`] but applies IDW smoothing over the k=1
+    /// ring at the appropriate coarse resolution for a gradient effect.
+    pub fn elevation_at_cell_smooth(&self, query_cell: CellIndex) -> Result<Option<f32>> {
+        let ll: LatLng = query_cell.into();
+        let center = ll.to_cell(self.coarse_res);
+        self.coarse_idw_k1(center, ll.lat(), ll.lng())
+    }
+
+    // -------------------------------------------------------------------------
+    // Pre-warming
+    // -------------------------------------------------------------------------
+
+    /// Eagerly open fine group files for all `cells` (at any resolution ≥ group_res).
     pub fn prefetch(&self, cells: impl IntoIterator<Item = CellIndex>) -> Result<()> {
         for cell in cells {
-            let parent = if cell.resolution() == self.group_res {
-                cell
-            } else {
-                cell.parent(self.group_res).ok_or_else(|| {
-                    anyhow::anyhow!("cell resolution is coarser than group resolution")
-                })?
-            };
-            self.group_for(parent)?;
+            if let Some(parent) = cell.parent(self.group_res) {
+                self.fine_group_for(parent)?;
+            }
         }
         Ok(())
     }
 
-    /// Warm the cache for all groups that cover the bounding box
-    /// `[lat_min, lat_max] × [lng_min, lng_max]`.
+    /// Eagerly open fine group files touching `[lat_min, lat_max] × [lng_min, lng_max]`.
     pub fn prefetch_bbox(
         &self,
-        lat_min: f64,
-        lat_max: f64,
-        lng_min: f64,
-        lng_max: f64,
+        lat_min: f64, lat_max: f64,
+        lng_min: f64, lng_max: f64,
     ) -> Result<()> {
-        // Sample the corners and interior at group resolution to find all
-        // touching groups.  A coarse grid at group_res is sufficient.
-        let corners = [
-            (lat_min, lng_min),
-            (lat_min, lng_max),
-            (lat_max, lng_min),
-            (lat_max, lng_max),
-            ((lat_min + lat_max) / 2.0, (lng_min + lng_max) / 2.0),
+        let lat_mid = (lat_min + lat_max) / 2.0;
+        let lng_mid = (lng_min + lng_max) / 2.0;
+        let samples = [
+            (lat_min, lng_min), (lat_min, lng_max),
+            (lat_max, lng_min), (lat_max, lng_max),
+            (lat_mid, lng_mid), (lat_min, lng_mid),
+            (lat_max, lng_mid), (lat_mid, lng_min),
+            (lat_mid, lng_max),
         ];
-        let cells: Vec<CellIndex> = corners
-            .into_iter()
-            .filter_map(|(lat, lng)| {
-                LatLng::new(lat, lng)
-                    .ok()
-                    .map(|ll| ll.to_cell(self.group_res))
-            })
-            .collect();
+        let cells: Vec<CellIndex> = samples.into_iter().filter_map(|(la, lo)| {
+            LatLng::new(la, lo).ok().map(|ll| ll.to_cell(self.group_res))
+        }).collect();
         self.prefetch(cells)
     }
 
-    /// The group resolution this reader was opened with.
-    pub fn group_resolution(&self) -> Resolution {
-        self.group_res
+    // -------------------------------------------------------------------------
+    // Accessors
+    // -------------------------------------------------------------------------
+
+    pub fn coarse_resolution(&self) -> Resolution { self.coarse_res }
+    pub fn fine_resolution(&self)   -> Resolution { self.fine_res }
+    pub fn group_resolution(&self)  -> Resolution { self.group_res }
+
+    // -------------------------------------------------------------------------
+    // Private helpers
+    // -------------------------------------------------------------------------
+
+    fn coarse_lookup(&self, coarse_cell: CellIndex) -> Option<f32> {
+        let slot = geoid_slot_index(u64::from(coarse_cell), u8::from(self.coarse_res));
+        decode_dem(&self.coarse_mmap, self.coarse_offset, self.coarse_scale, slot)
     }
 
-    /// The child (sample) resolution this reader was opened with.
-    pub fn child_resolution(&self) -> Resolution {
-        self.child_res
-    }
+    fn coarse_idw_k1(&self, center: CellIndex, lat: f64, lng: f64) -> Result<Option<f32>> {
+        let mut weighted_sum = 0.0f64;
+        let mut weight_total = 0.0f64;
 
-    // Fetch (and cache) the GroupData for `parent`, returning None if the
-    // group file does not exist (ocean-only group).
-    fn group_for(&self, parent: CellIndex) -> Result<Option<Arc<GroupData>>> {
-        let id = u64::from(parent);
-
-        // Fast path: already cached.
-        {
-            let mut cache = self.cache.lock().unwrap();
-            if let Some(data) = cache.get(&id) {
-                return Ok(Some(Arc::clone(data)));
+        for neighbor in center.grid_disk_safe(1) {
+            if let Some(val) = self.coarse_lookup(neighbor) {
+                let n_ll: LatLng = neighbor.into();
+                let dlat = n_ll.lat() - lat;
+                let dlng = n_ll.lng() - lng;
+                // 1e-14 prevents division by zero when query is exactly at a cell centre.
+                let d2 = (dlat * dlat + dlng * dlng).max(1e-14);
+                weighted_sum += val as f64 / d2;
+                weight_total += 1.0 / d2;
             }
         }
 
-        // Slow path: open the file.  The lock is released while doing I/O so
-        // other threads can serve cache hits concurrently.  Two threads racing
-        // on the same parent will both open the file; the second put() simply
-        // overwrites the first with an equivalent Arc — benign.
-        let path = self.dem_dir.join(format!("{parent}.h3dem"));
-        if !path.exists() {
-            return Ok(None);
+        if weight_total == 0.0 { return Ok(None); }
+        Ok(Some((weighted_sum / weight_total) as f32))
+    }
+
+    /// Return the cached FineGroup for `group_parent`, opening it if needed.
+    /// Returns `Ok(None)` if the group file does not exist (flat / all-ocean group).
+    fn fine_group_for(&self, group_parent: CellIndex) -> Result<Option<Arc<FineGroup>>> {
+        let id = u64::from(group_parent);
+
+        // Fast path: LRU hit.
+        {
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(fg) = cache.get(&id) {
+                return Ok(Some(Arc::clone(fg)));
+            }
         }
 
-        let data = Arc::new(GroupData::open(&path, parent, self.child_res)?);
-        self.cache.lock().unwrap().put(id, Arc::clone(&data));
-        Ok(Some(data))
+        // Slow path: open file.  Lock released during I/O so other threads can
+        // serve cache hits concurrently.
+        let path = self.fine_dir.join(format!("{group_parent}.h3dem"));
+        if !path.exists() {
+            return Ok(None); // flat or all-ocean group
+        }
+
+        let fg = Arc::new(FineGroup::open(&path)?);
+        self.cache.lock().unwrap().put(id, Arc::clone(&fg));
+        Ok(Some(fg))
     }
 }
 
@@ -274,72 +424,82 @@ impl DemReader {
 
 /// Memory-mapped reader for a single `.h3g` geoid-undulation file.
 ///
-/// The cell index (~1–2 MB for resolution 4) is built once at open time and
-/// held in memory.  All subsequent lookups are lock-free — the reader can be
-/// shared across threads via `Arc<GeoidReader>` without contention.
+/// Lookups are O(1) — the slot index is computed directly from the H3 cell
+/// ID bits (see [`crate::index`]).  Share via `Arc<GeoidReader>`; no locks needed.
 pub struct GeoidReader {
-    mmap: Mmap,
+    mmap:         Mmap,
     value_offset: f32,
-    value_scale: f32,
-    resolution: Resolution,
-    /// H3 cell id (u64) → position in the values array.
-    index: HashMap<u64, u32>,
+    value_scale:  f32,
+    resolution:   Resolution,
 }
 
 impl GeoidReader {
-    /// Open the geoid file at `path` (e.g. `egm96-h3r4.h3g`).
+    /// Open a `.h3g` geoid file (e.g. `egm96-h3r3.h3g`).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let mmap = open_mmap(path)?;
-        let hdr = parse_header(&mmap);
+        let hdr  = parse_header(&mmap);
 
-        // Reproduce the writer's iteration order exactly:
-        //   CellIndex::base_cells().flat_map(|base| base.children(resolution))
-        let mut index = HashMap::with_capacity(hdr.value_count as usize);
-        for (i, cell) in CellIndex::base_cells()
-            .flat_map(|base| base.children(hdr.child_res))
-            .enumerate()
-        {
-            index.insert(u64::from(cell), i as u32);
-        }
+        let resolution = Resolution::try_from(hdr.child_res)
+            .map_err(|_| anyhow::anyhow!("corrupt geoid file: invalid resolution byte"))?;
 
-        Ok(GeoidReader {
-            mmap,
-            value_offset: hdr.value_offset,
-            value_scale: hdr.value_scale,
-            resolution: hdr.child_res,
-            index,
-        })
+        let expected = HEADER_BYTES + geoid_slot_count(hdr.child_res) * 2;
+        anyhow::ensure!(
+            mmap.len() >= expected,
+            "geoid file {} truncated (expected ≥ {} bytes, got {})",
+            path.display(), expected, mmap.len()
+        );
+
+        Ok(GeoidReader { mmap, value_offset: hdr.value_offset, value_scale: hdr.value_scale, resolution })
     }
 
-    /// Geoid undulation in metres for an H3 cell at the geoid's resolution.
-    ///
-    /// Returns `None` only if `cell` is at the wrong resolution.
+    /// Geoid undulation in metres for a cell at this file's resolution.
+    /// Returns `None` only when `cell` is at the wrong resolution.
     #[inline]
     pub fn undulation_at_cell(&self, cell: CellIndex) -> Option<f32> {
-        let &idx = self.index.get(&u64::from(cell))?;
-        Some(decode(&self.mmap, self.value_offset, self.value_scale, idx as usize))
+        if cell.resolution() != self.resolution { return None; }
+        let slot = geoid_slot_index(u64::from(cell), u8::from(self.resolution));
+        Some(decode_geoid(&self.mmap, self.value_offset, self.value_scale, slot))
     }
 
-    /// Geoid undulation in metres for the H3 cell covering (lat, lng) in degrees.
-    ///
-    /// The point is snapped to the nearest cell centre at the geoid's
-    /// resolution — no interpolation.
-    pub fn undulation_at(&self, lat: f64, lng: f64) -> Result<Option<f32>> {
-        let ll = LatLng::new(lat, lng).context("invalid lat/lng")?;
-        let cell = ll.to_cell(self.resolution);
-        Ok(self.undulation_at_cell(cell))
+    /// Geoid undulation in metres for the point (lat °, lng °).
+    pub fn undulation_at(&self, lat: f64, lng: f64) -> Result<f32> {
+        let cell = LatLng::new(lat, lng)
+            .context("invalid lat/lng")?
+            .to_cell(self.resolution);
+        let slot = geoid_slot_index(u64::from(cell), u8::from(self.resolution));
+        Ok(decode_geoid(&self.mmap, self.value_offset, self.value_scale, slot))
     }
 
-    /// The H3 resolution of the cells stored in this geoid file.
-    pub fn resolution(&self) -> Resolution {
-        self.resolution
+    /// Like [`undulation_at`] but with IDW smoothing over the k=1 ring.
+    pub fn undulation_at_smooth(&self, lat: f64, lng: f64) -> Result<f32> {
+        let center = LatLng::new(lat, lng)
+            .context("invalid lat/lng")?
+            .to_cell(self.resolution);
+
+        let mut weighted_sum = 0.0f64;
+        let mut weight_total = 0.0f64;
+
+        for neighbor in center.grid_disk_safe(1) {
+            if let Some(val) = self.undulation_at_cell(neighbor) {
+                let n_ll: LatLng = neighbor.into();
+                let dlat = n_ll.lat() - lat;
+                let dlng = n_ll.lng() - lng;
+                let d2 = (dlat * dlat + dlng * dlng).max(1e-14);
+                weighted_sum += val as f64 / d2;
+                weight_total += 1.0 / d2;
+            }
+        }
+
+        if weight_total == 0.0 { return self.undulation_at(lat, lng); }
+        Ok((weighted_sum / weight_total) as f32)
     }
 
-    /// Convert an ellipsoidal elevation to mean-sea-level (orthometric) height
-    /// for a given cell.
-    ///
-    /// `ellipsoidal_m = msl_m + undulation`, so `msl_m = ellipsoidal_m - undulation`.
+    /// The H3 resolution of the cells in this file.
+    pub fn resolution(&self) -> Resolution { self.resolution }
+
+    /// Convert an ellipsoidal elevation to mean-sea-level height.
+    /// `msl = ellipsoidal − undulation`
     #[inline]
     pub fn to_msl(&self, cell: CellIndex, ellipsoidal_m: f32) -> Option<f32> {
         Some(ellipsoidal_m - self.undulation_at_cell(cell)?)

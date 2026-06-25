@@ -1,4 +1,5 @@
 pub mod geoid;
+pub mod index;
 pub mod reader;
 pub mod tile;
 
