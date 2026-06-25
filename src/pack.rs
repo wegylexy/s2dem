@@ -29,12 +29,11 @@
 //! ```
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use h3o::CellIndex;
-use memmap2::Mmap;
 
 use crate::index::{child_slot_index, dem_slot_count, geoid_slot_count, geoid_slot_index};
 
@@ -132,52 +131,87 @@ pub fn write_dem(
     Ok(())
 }
 
-/// Memory-mapped reader for a combined DEM file.
+/// Reader for a combined DEM file (raw `.h3dem` or `.h3dem.zst`).
+///
+/// Detail blocks are held as individual heap allocations (~33 KB each at r3-8)
+/// to avoid a single large contiguous request.
 pub struct DemFile {
-    mmap:              Mmap,
     pub group_res:     u8,
     pub detail_res:    u8,
     pub group_offset:  f32,
     pub group_scale:   f32,
     pub index_slots:   usize,
-    group_array_off:   usize, // byte start of u16 group slot array
-    detail_idx_off:    usize, // byte start of detail index (u64 array)
-    pub slots_per_grp: usize, // 7^(detail_res - group_res)
+    pub slots_per_grp: usize,
+    group_slots:       Box<[u16]>,               // [index_slots]
+    detail_blocks:     Box<[Option<Box<[u8]>>]>, // [index_slots], each = one raw detail block
 }
 
 impl DemFile {
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-        let mmap = unsafe { Mmap::map(&file) }
-            .with_context(|| format!("mmap {}", path.display()))?;
-        #[cfg(unix)]
-        let _ = mmap.advise(memmap2::Advice::Random);
+        if path.extension().and_then(|e| e.to_str()) == Some("zst") {
+            let dec = zstd::Decoder::new(file)
+                .with_context(|| format!("zstd open {}", path.display()))?;
+            Self::read_from(dec, path)
+        } else {
+            Self::read_from(BufReader::new(file), path)
+        }
+    }
 
-        anyhow::ensure!(mmap.len() >= FILE_HEADER, "DEM file too small");
-        let magic = u32::from_le_bytes(mmap[0..4].try_into().unwrap());
+    fn read_from(mut r: impl Read, path: &Path) -> Result<Self> {
+        let mut hdr = [0u8; FILE_HEADER];
+        r.read_exact(&mut hdr)
+            .with_context(|| format!("read header {}", path.display()))?;
+
+        let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
         anyhow::ensure!(magic == DEM_MAGIC, "not a valid DEM file (bad magic)");
 
-        let group_res  = mmap[5];
-        let detail_res = mmap[6];
-        let index_slots = u32::from_le_bytes(mmap[8..12].try_into().unwrap()) as usize;
+        let group_res   = hdr[5];
+        let detail_res  = hdr[6];
+        let index_slots = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
         anyhow::ensure!(index_slots == geoid_slot_count(group_res), "index_slots mismatch");
 
-        let group_offset = f32::from_le_bytes(mmap[FILE_HEADER..FILE_HEADER+4].try_into().unwrap());
-        let group_scale  = f32::from_le_bytes(mmap[FILE_HEADER+4..FILE_HEADER+8].try_into().unwrap());
+        let mut ghdr = [0u8; GROUP_HDR];
+        r.read_exact(&mut ghdr)?;
+        let group_offset = f32::from_le_bytes(ghdr[0..4].try_into().unwrap());
+        let group_scale  = f32::from_le_bytes(ghdr[4..8].try_into().unwrap());
 
-        let group_array_off = FILE_HEADER + GROUP_HDR;
-        let detail_idx_off  = group_array_off + index_slots * 2;
+        let mut raw_slots = vec![0u8; index_slots * 2];
+        r.read_exact(&mut raw_slots)?;
+        let group_slots: Box<[u16]> = raw_slots
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
 
-        let min_size = detail_idx_off + index_slots * DETAIL_IDX;
-        anyhow::ensure!(mmap.len() >= min_size, "DEM file truncated");
+        let mut raw_idx = vec![0u8; index_slots * DETAIL_IDX];
+        r.read_exact(&mut raw_idx)?;
+        // write_dem emits blocks in ascending slot order, so iterating slots 0..N
+        // reads the stream sequentially — works for both plain and zstd sources.
+        let detail_offsets: Vec<u64> = raw_idx
+            .chunks_exact(DETAIL_IDX)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+
+        let slots_per_grp = dem_slot_count(group_res, detail_res);
+        let block_len     = DETAIL_BLK_HDR + slots_per_grp * 2;
+        let mut detail_blocks: Vec<Option<Box<[u8]>>> = vec![None; index_slots];
+
+        for (slot, &off) in detail_offsets.iter().enumerate() {
+            if off != 0 {
+                let mut block = vec![0u8; block_len];
+                r.read_exact(&mut block)
+                    .with_context(|| format!("read detail block slot {slot}"))?;
+                detail_blocks[slot] = Some(block.into_boxed_slice());
+            }
+        }
 
         Ok(DemFile {
-            mmap, group_res, detail_res,
+            group_res, detail_res,
             group_offset, group_scale,
-            index_slots,
-            group_array_off,
-            detail_idx_off,
-            slots_per_grp: dem_slot_count(group_res, detail_res),
+            index_slots, slots_per_grp,
+            group_slots,
+            detail_blocks: detail_blocks.into_boxed_slice(),
         })
     }
 
@@ -185,64 +219,47 @@ impl DemFile {
     #[inline]
     pub fn group_peak(&self, group_cell: CellIndex) -> Option<f32> {
         let slot = geoid_slot_index(u64::from(group_cell), self.group_res);
-        let b = self.group_array_off + slot * 2;
-        let raw = u16::from_le_bytes(self.mmap[b..b + 2].try_into().unwrap());
+        let raw  = self.group_slots[slot];
         if raw == 0 { None } else { Some(self.group_offset + self.group_scale * raw as f32) }
     }
 
     /// Detail elevation for `detail_cell` within `group_parent` (O(1)).
     ///
-    /// Returns `None` if the group has no detail block or the slot is zero
-    /// (flat area within a bumpy group).
+    /// Returns `None` if the group has no detail block or the slot is zero.
     #[inline]
     pub fn detail_elev(&self, detail_cell: CellIndex, group_parent: CellIndex) -> Option<f32> {
-        let g_slot   = geoid_slot_index(u64::from(group_parent), self.group_res);
-        let idx_off  = self.detail_idx_off + g_slot * DETAIL_IDX;
-        let block_off = u64::from_le_bytes(
-            self.mmap[idx_off..idx_off + 8].try_into().unwrap()
-        ) as usize;
-        if block_off == 0 { return None; }
-
-        let d_slot  = child_slot_index(u64::from(detail_cell), self.group_res, self.detail_res);
-        let d_off   = block_off;
-        let d_offset = f32::from_le_bytes(self.mmap[d_off..d_off + 4].try_into().unwrap());
-        let d_scale  = f32::from_le_bytes(self.mmap[d_off + 4..d_off + 8].try_into().unwrap());
-        let raw_off  = d_off + DETAIL_BLK_HDR + d_slot * 2;
-        let raw = u16::from_le_bytes(self.mmap[raw_off..raw_off + 2].try_into().unwrap());
+        let g_slot = geoid_slot_index(u64::from(group_parent), self.group_res);
+        let block  = self.detail_blocks[g_slot].as_deref()?;
+        let d_slot = child_slot_index(u64::from(detail_cell), self.group_res, self.detail_res);
+        let d_offset = f32::from_le_bytes(block[0..4].try_into().unwrap());
+        let d_scale  = f32::from_le_bytes(block[4..8].try_into().unwrap());
+        let raw_off  = DETAIL_BLK_HDR + d_slot * 2;
+        let raw = u16::from_le_bytes(block[raw_off..raw_off + 2].try_into().unwrap());
         if raw == 0 { None } else { Some(d_offset + d_scale * raw as f32) }
     }
 
     /// Extract the detail block for `group_cell` (used when rebuilding the file for trim).
     pub fn extract_detail(&self, group_cell: CellIndex) -> Option<DemDetailData> {
-        let g_slot  = geoid_slot_index(u64::from(group_cell), self.group_res);
-        let idx_off = self.detail_idx_off + g_slot * DETAIL_IDX;
-        let block_off = u64::from_le_bytes(
-            self.mmap[idx_off..idx_off + 8].try_into().unwrap()
-        ) as usize;
-        if block_off == 0 { return None; }
-
-        let value_offset = f32::from_le_bytes(self.mmap[block_off..block_off + 4].try_into().unwrap());
-        let value_scale  = f32::from_le_bytes(self.mmap[block_off + 4..block_off + 8].try_into().unwrap());
-        let slots_start  = block_off + DETAIL_BLK_HDR;
-        let mut slots    = Vec::with_capacity(self.slots_per_grp);
+        let g_slot = geoid_slot_index(u64::from(group_cell), self.group_res);
+        let block  = self.detail_blocks[g_slot].as_deref()?;
+        let value_offset = f32::from_le_bytes(block[0..4].try_into().unwrap());
+        let value_scale  = f32::from_le_bytes(block[4..8].try_into().unwrap());
+        let mut slots = Vec::with_capacity(self.slots_per_grp);
         for i in 0..self.slots_per_grp {
-            let b = slots_start + i * 2;
-            slots.push(u16::from_le_bytes(self.mmap[b..b + 2].try_into().unwrap()));
+            let b = DETAIL_BLK_HDR + i * 2;
+            slots.push(u16::from_le_bytes(block[b..b + 2].try_into().unwrap()));
         }
         Some(DemDetailData { value_offset, value_scale, slots })
     }
 
     /// Iterate over all non-ocean group slots: yields (slot_index, raw_u16).
     pub fn iter_group_slots(&self) -> impl Iterator<Item = (usize, u16)> + '_ {
-        (0..self.index_slots).filter_map(move |i| {
-            let b = self.group_array_off + i * 2;
-            let raw = u16::from_le_bytes(self.mmap[b..b + 2].try_into().unwrap());
-            if raw == 0 { None } else { Some((i, raw)) }
-        })
+        self.group_slots.iter().enumerate()
+            .filter_map(|(i, &raw)| if raw != 0 { Some((i, raw)) } else { None })
     }
 
     pub fn detail_count(&self) -> u32 {
-        u32::from_le_bytes(self.mmap[12..16].try_into().unwrap())
+        self.detail_blocks.iter().filter(|b| b.is_some()).count() as u32
     }
 
     /// Compute total file size for a given number of detail groups (for analysis).

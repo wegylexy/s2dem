@@ -10,6 +10,7 @@
 //!
 //! [`DemReader`] is `Send + Sync`; share via `Arc` across threads.
 
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -21,10 +22,23 @@ use crate::index::{geoid_slot_count, geoid_slot_index};
 use crate::pack::DemFile;
 
 // ---------------------------------------------------------------------------
-// Geoid reader — 12-byte header + flat u16 slot array
+// Backing store — mmap for raw files, heap buffer for .zst files
 // ---------------------------------------------------------------------------
 
-const GEOID_HEADER: usize = 12;
+enum MappedData {
+    Mmap(Mmap),
+    Buf(Vec<u8>),
+}
+
+impl std::ops::Deref for MappedData {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Mmap(m) => m,
+            Self::Buf(v) => v,
+        }
+    }
+}
 
 fn open_mmap(path: &Path) -> Result<Mmap> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -35,9 +49,30 @@ fn open_mmap(path: &Path) -> Result<Mmap> {
     Ok(mmap)
 }
 
-/// Memory-mapped reader for a single `.h3g` geoid-undulation file.
+/// Open a raw or zstd-compressed file.  `.zst` extension → decompress into memory.
+fn open_data(path: &Path) -> Result<MappedData> {
+    if path.extension().and_then(|e| e.to_str()) == Some("zst") {
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let mut decoder = zstd::Decoder::new(file)
+            .with_context(|| format!("zstd open {}", path.display()))?;
+        let mut buf = Vec::new();
+        decoder.read_to_end(&mut buf)
+            .with_context(|| format!("zstd decompress {}", path.display()))?;
+        Ok(MappedData::Buf(buf))
+    } else {
+        open_mmap(path).map(MappedData::Mmap)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geoid reader — 12-byte header + flat u16 slot array
+// ---------------------------------------------------------------------------
+
+const GEOID_HEADER: usize = 12;
+
+/// Memory-mapped reader for a single `.h3g` (or `.h3g.zst`) geoid-undulation file.
 pub struct GeoidReader {
-    mmap:         Mmap,
+    mmap:         MappedData,
     value_offset: f32,
     value_scale:  f32,
     resolution:   Resolution,
@@ -46,7 +81,7 @@ pub struct GeoidReader {
 impl GeoidReader {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let mmap = open_mmap(path)?;
+        let mmap = open_data(path)?;
 
         let value_offset = f32::from_le_bytes(mmap[0..4].try_into().unwrap());
         let value_scale  = f32::from_le_bytes(mmap[4..8].try_into().unwrap());

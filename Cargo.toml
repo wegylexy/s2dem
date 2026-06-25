@@ -18,3 +18,4 @@ rayon = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 memmap2 = "0.9"
+zstd = "0.13"

@@ -51,15 +51,16 @@ FROM debian:bookworm-slim AS geoid-data
 ARG GEOID_RES=5
 COPY --from=builder /build/target/release/h3dem /usr/local/bin/h3dem
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl bzip2 \
+    && apt-get install -y --no-install-recommends curl bzip2 zstd \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /egm96-src /data/geoid \
     && curl -fSL \
        "https://downloads.sourceforge.net/project/geographiclib/geoids-distrib/egm96-5.tar.bz2" \
        | tar xjf - --wildcards --strip-components=1 -C /egm96-src '*.pgm' \
     && h3dem geoid /egm96-src /data/geoid --geoid-resolution "${GEOID_RES}" \
+    && zstd -19 --rm /data/geoid/*.h3g \
     && rm -rf /egm96-src /usr/local/bin/h3dem \
-    && apt-get purge -y --auto-remove curl bzip2
+    && apt-get purge -y --auto-remove curl bzip2 zstd
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Stage: dem-data
@@ -101,13 +102,18 @@ ARG VARIANCE_THRESHOLD=0
 COPY --from=builder /build/target/release/h3dem /usr/local/bin/h3dem
 # Tiles are provided via: docker buildx build --build-context tiles=/path/to/tif-dir ...
 COPY --from=tiles . /src-tiles/
-RUN mkdir -p /data/dem \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends zstd \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /data/dem \
     && h3dem dem /src-tiles /data/dem \
        --resolution          "${RESOLUTION}" \
        --group-resolution    "${GROUP_RES}" \
        --variance-resolution "${VARIANCE_RESOLUTION}" \
        --variance-threshold  "${VARIANCE_THRESHOLD}" \
-    && rm -rf /src-tiles /usr/local/bin/h3dem
+    && zstd -19 --rm /data/dem/*.h3dem \
+    && rm -rf /src-tiles /usr/local/bin/h3dem \
+    && apt-get purge -y --auto-remove zstd
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Stage: runtime (default target)
