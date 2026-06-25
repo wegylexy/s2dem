@@ -1,0 +1,255 @@
+//! Combined DEM file format: group layer (LOS pre-scan) + detail layer (accurate check).
+//!
+//! # File format (`dem-r{G}-{D}.h3dem`, little-endian)
+//!
+//! ```text
+//! Header (16 bytes):
+//!   [0..4]   u32  DEM_MAGIC
+//!   [4]      u8   version = 1
+//!   [5]      u8   group_res     — LOS pre-scan resolution
+//!   [6]      u8   detail_res    — fine terrain resolution
+//!   [7]      u8   padding
+//!   [8..12]  u32  index_slots   = 122 × 7^group_res
+//!   [12..16] u32  detail_count  — groups with detail blocks
+//!
+//! Group section (immediately after header):
+//!   [0..4]   f32  group_value_offset
+//!   [4..8]   f32  group_value_scale
+//!   [8..]    u16  × index_slots  — max peak per group cell (0 = ocean)
+//!            Slot: geoid_slot_index(group_cell, group_res)
+//!
+//! Detail index (immediately after group section):
+//!   u64  × index_slots  — byte offset from file start to detail block (0 = no detail)
+//!
+//! Detail blocks (remaining data, in slot-index order):
+//!   [0..4]  f32  detail_value_offset
+//!   [4..8]  f32  detail_value_scale
+//!   [8..]   u16  × 7^(detail_res − group_res)  — fine elevations (0 = ocean/flat sentinel)
+//!           Slot: child_slot_index(detail_cell, group_res, detail_res)
+//! ```
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use h3o::CellIndex;
+use memmap2::Mmap;
+
+use crate::index::{child_slot_index, dem_slot_count, geoid_slot_count, geoid_slot_index};
+
+pub const DEM_MAGIC: u32 = 0x4D443348; // "H3DM"
+const VERSION: u8 = 1;
+pub const FILE_HEADER: usize = 16;
+const GROUP_HDR: usize = 8;    // f32 offset + f32 scale
+const DETAIL_IDX: usize = 8;   // u64 per index entry
+const DETAIL_BLK_HDR: usize = 8; // f32 offset + f32 scale per detail block
+
+/// Per-group data for writing a combined DEM file.
+pub struct DemGroupData {
+    /// `geoid_slot_index(group_cell, group_res)`
+    pub slot_index:  usize,
+    /// Pre-encoded group max peak (shared global offset/scale).
+    pub group_raw:   u16,
+    /// Detail block if this group passed the variance threshold; `None` otherwise.
+    pub detail:      Option<DemDetailData>,
+}
+
+pub struct DemDetailData {
+    pub value_offset: f32,
+    pub value_scale:  f32,
+    /// Length = `dem_slot_count(group_res, detail_res)`.
+    pub slots:        Vec<u16>,
+}
+
+/// Write a combined DEM file from a collection of land groups.
+pub fn write_dem(
+    path: &Path,
+    group_res: u8,
+    detail_res: u8,
+    group_value_offset: f32,
+    group_value_scale: f32,
+    groups: &[DemGroupData],
+) -> Result<()> {
+    let index_slots = geoid_slot_count(group_res);
+    let slots_per_group = dem_slot_count(group_res, detail_res);
+    let detail_block_bytes = DETAIL_BLK_HDR + slots_per_group * 2;
+
+    // Sort by slot_index for sequential data layout.
+    let mut sorted: Vec<&DemGroupData> = groups.iter().collect();
+    sorted.sort_unstable_by_key(|g| g.slot_index);
+
+    // Compute detail block file offsets.
+    let group_section_bytes = GROUP_HDR + index_slots * 2;
+    let detail_index_bytes  = index_slots * DETAIL_IDX;
+    let data_start = FILE_HEADER + group_section_bytes + detail_index_bytes;
+
+    let mut detail_offsets = vec![0u64; index_slots];
+    let mut cur = data_start as u64;
+    for g in &sorted {
+        if g.detail.is_some() {
+            detail_offsets[g.slot_index] = cur;
+            cur += detail_block_bytes as u64;
+        }
+    }
+
+    // Build group slot array.
+    let mut group_slots = vec![0u16; index_slots];
+    for g in &sorted {
+        group_slots[g.slot_index] = g.group_raw;
+    }
+
+    let detail_count = sorted.iter().filter(|g| g.detail.is_some()).count();
+
+    let mut w = BufWriter::new(
+        File::create(path).with_context(|| format!("Creating {}", path.display()))?,
+    );
+
+    // Header
+    w.write_all(&DEM_MAGIC.to_le_bytes())?;
+    w.write_all(&[VERSION, group_res, detail_res, 0u8])?;
+    w.write_all(&(index_slots as u32).to_le_bytes())?;
+    w.write_all(&(detail_count as u32).to_le_bytes())?;
+
+    // Group section
+    w.write_all(&group_value_offset.to_le_bytes())?;
+    w.write_all(&group_value_scale.to_le_bytes())?;
+    for &raw in &group_slots { w.write_all(&raw.to_le_bytes())?; }
+
+    // Detail index
+    for &off in &detail_offsets { w.write_all(&off.to_le_bytes())?; }
+
+    // Detail blocks in slot order
+    for g in &sorted {
+        if let Some(ref d) = g.detail {
+            w.write_all(&d.value_offset.to_le_bytes())?;
+            w.write_all(&d.value_scale.to_le_bytes())?;
+            for &s in &d.slots { w.write_all(&s.to_le_bytes())?; }
+        }
+    }
+
+    w.flush()?;
+    Ok(())
+}
+
+/// Memory-mapped reader for a combined DEM file.
+pub struct DemFile {
+    mmap:              Mmap,
+    pub group_res:     u8,
+    pub detail_res:    u8,
+    pub group_offset:  f32,
+    pub group_scale:   f32,
+    pub index_slots:   usize,
+    group_array_off:   usize, // byte start of u16 group slot array
+    detail_idx_off:    usize, // byte start of detail index (u64 array)
+    pub slots_per_grp: usize, // 7^(detail_res - group_res)
+}
+
+impl DemFile {
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let mmap = unsafe { Mmap::map(&file) }
+            .with_context(|| format!("mmap {}", path.display()))?;
+        #[cfg(unix)]
+        let _ = mmap.advise(memmap2::Advice::Random);
+
+        anyhow::ensure!(mmap.len() >= FILE_HEADER, "DEM file too small");
+        let magic = u32::from_le_bytes(mmap[0..4].try_into().unwrap());
+        anyhow::ensure!(magic == DEM_MAGIC, "not a valid DEM file (bad magic)");
+
+        let group_res  = mmap[5];
+        let detail_res = mmap[6];
+        let index_slots = u32::from_le_bytes(mmap[8..12].try_into().unwrap()) as usize;
+        anyhow::ensure!(index_slots == geoid_slot_count(group_res), "index_slots mismatch");
+
+        let group_offset = f32::from_le_bytes(mmap[FILE_HEADER..FILE_HEADER+4].try_into().unwrap());
+        let group_scale  = f32::from_le_bytes(mmap[FILE_HEADER+4..FILE_HEADER+8].try_into().unwrap());
+
+        let group_array_off = FILE_HEADER + GROUP_HDR;
+        let detail_idx_off  = group_array_off + index_slots * 2;
+
+        let min_size = detail_idx_off + index_slots * DETAIL_IDX;
+        anyhow::ensure!(mmap.len() >= min_size, "DEM file truncated");
+
+        Ok(DemFile {
+            mmap, group_res, detail_res,
+            group_offset, group_scale,
+            index_slots,
+            group_array_off,
+            detail_idx_off,
+            slots_per_grp: dem_slot_count(group_res, detail_res),
+        })
+    }
+
+    /// Max-peak elevation for `group_cell` (O(1) — for fast LOS pre-scan).
+    #[inline]
+    pub fn group_peak(&self, group_cell: CellIndex) -> Option<f32> {
+        let slot = geoid_slot_index(u64::from(group_cell), self.group_res);
+        let b = self.group_array_off + slot * 2;
+        let raw = u16::from_le_bytes(self.mmap[b..b + 2].try_into().unwrap());
+        if raw == 0 { None } else { Some(self.group_offset + self.group_scale * raw as f32) }
+    }
+
+    /// Detail elevation for `detail_cell` within `group_parent` (O(1)).
+    ///
+    /// Returns `None` if the group has no detail block or the slot is zero
+    /// (flat area within a bumpy group).
+    #[inline]
+    pub fn detail_elev(&self, detail_cell: CellIndex, group_parent: CellIndex) -> Option<f32> {
+        let g_slot   = geoid_slot_index(u64::from(group_parent), self.group_res);
+        let idx_off  = self.detail_idx_off + g_slot * DETAIL_IDX;
+        let block_off = u64::from_le_bytes(
+            self.mmap[idx_off..idx_off + 8].try_into().unwrap()
+        ) as usize;
+        if block_off == 0 { return None; }
+
+        let d_slot  = child_slot_index(u64::from(detail_cell), self.group_res, self.detail_res);
+        let d_off   = block_off;
+        let d_offset = f32::from_le_bytes(self.mmap[d_off..d_off + 4].try_into().unwrap());
+        let d_scale  = f32::from_le_bytes(self.mmap[d_off + 4..d_off + 8].try_into().unwrap());
+        let raw_off  = d_off + DETAIL_BLK_HDR + d_slot * 2;
+        let raw = u16::from_le_bytes(self.mmap[raw_off..raw_off + 2].try_into().unwrap());
+        if raw == 0 { None } else { Some(d_offset + d_scale * raw as f32) }
+    }
+
+    /// Extract the detail block for `group_cell` (used when rebuilding the file for trim).
+    pub fn extract_detail(&self, group_cell: CellIndex) -> Option<DemDetailData> {
+        let g_slot  = geoid_slot_index(u64::from(group_cell), self.group_res);
+        let idx_off = self.detail_idx_off + g_slot * DETAIL_IDX;
+        let block_off = u64::from_le_bytes(
+            self.mmap[idx_off..idx_off + 8].try_into().unwrap()
+        ) as usize;
+        if block_off == 0 { return None; }
+
+        let value_offset = f32::from_le_bytes(self.mmap[block_off..block_off + 4].try_into().unwrap());
+        let value_scale  = f32::from_le_bytes(self.mmap[block_off + 4..block_off + 8].try_into().unwrap());
+        let slots_start  = block_off + DETAIL_BLK_HDR;
+        let mut slots    = Vec::with_capacity(self.slots_per_grp);
+        for i in 0..self.slots_per_grp {
+            let b = slots_start + i * 2;
+            slots.push(u16::from_le_bytes(self.mmap[b..b + 2].try_into().unwrap()));
+        }
+        Some(DemDetailData { value_offset, value_scale, slots })
+    }
+
+    /// Iterate over all non-ocean group slots: yields (slot_index, raw_u16).
+    pub fn iter_group_slots(&self) -> impl Iterator<Item = (usize, u16)> + '_ {
+        (0..self.index_slots).filter_map(move |i| {
+            let b = self.group_array_off + i * 2;
+            let raw = u16::from_le_bytes(self.mmap[b..b + 2].try_into().unwrap());
+            if raw == 0 { None } else { Some((i, raw)) }
+        })
+    }
+
+    pub fn detail_count(&self) -> u32 {
+        u32::from_le_bytes(self.mmap[12..16].try_into().unwrap())
+    }
+
+    /// Compute total file size for a given number of detail groups (for analysis).
+    pub fn projected_size(&self, detail_groups: usize) -> usize {
+        let block = DETAIL_BLK_HDR + self.slots_per_grp * 2;
+        FILE_HEADER + GROUP_HDR + self.index_slots * 2
+            + self.index_slots * DETAIL_IDX
+            + detail_groups * block
+    }
+}

@@ -31,24 +31,24 @@ RUN touch src/main.rs src/lib.rs && cargo build --release
 # Downloads egm96-5.pgm automatically, converts it, and embeds the result.
 #
 # Configuration:
-#   GEOID_RES — H3 resolution for geoid sampling (default 3, ~84 KB output)
+#   GEOID_RES — H3 resolution for geoid sampling (default 5, ~4 MB output)
 #
 # Build:
 #   docker buildx build \
-#     --build-arg GEOID_RES=3 \
+#     --build-arg GEOID_RES=5 \
 #     --target geoid-data \
-#     -t wegylexy/h3egm:egm96-r3 \
+#     -t wegylexy/h3egm:egm96-r5 \
 #     .
 #
 # Consume:
-#   COPY --from=wegylexy/h3egm:egm96-r3 /data/geoid /data/geoid
-#   # file: /data/geoid/egm96-h3r3.h3g
+#   COPY --from=wegylexy/h3egm:egm96-r5 /data/geoid /data/geoid
+#   # file: /data/geoid/egm96-r5.h3g
 #
 # Migration from old S2 images:
-#   old wegylexy/s2egm:egm96-s11  →  GEOID_RES=6, tag wegylexy/h3egm:egm96-r6
+#   old wegylexy/s2egm:egm96-s11  →  GEOID_RES=5, tag wegylexy/h3egm:egm96-r5
 # ══════════════════════════════════════════════════════════════════════════════
 FROM debian:bookworm-slim AS geoid-data
-ARG GEOID_RES=3
+ARG GEOID_RES=5
 COPY --from=builder /build/target/release/h3dem /usr/local/bin/h3dem
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl bzip2 \
@@ -64,62 +64,68 @@ RUN apt-get update \
 # ══════════════════════════════════════════════════════════════════════════════
 # Stage: dem-data
 #
-# Converts 15-A.tif … 15-X.tif to a coarse DEM file (one global file) plus
-# fine DEM group files (one per GROUP_RES cell, only for "bumpy" areas).
+# Converts 15-A.tif … 15-X.tif to a combined DEM file containing:
+#   - group layer (max peak at GROUP_RES, for fast LOS pre-scan)
+#   - detail layer (fine terrain at RESOLUTION, for bumpy groups)
 #
 # Configuration:
-#   COARSE_RES          — coarse (peak-culling) layer resolution (default 6, ~27 MB)
-#   FINE_RES            — fine (terrain-detail) layer resolution  (default 9)
-#   GROUP_RES           — grouping resolution for fine files      (default 3, ~229 KB/file)
-#   VARIANCE_THRESHOLD  — σ threshold (metres) above which a coarse cell gets
-#                         fine detail; lower = more files, higher accuracy (default 50.0)
+#   RESOLUTION          — detail terrain resolution    (default 8, ≈ 15″ source)
+#   GROUP_RES           — group/pre-scan resolution    (default 3, ~60 km cells)
+#   VARIANCE_RESOLUTION — σ evaluation resolution      (default 0 = auto = RESOLUTION−2)
+#   VARIANCE_THRESHOLD  — σ threshold (metres) above which a group gets detail
+#                         (default 5.0; use 0 to keep all land)
 #
 # Tiles must be provided as the named build context 'tiles':
 #   docker buildx build \
 #     --build-context tiles=/path/to/directory/containing/15-X.tif \
-#     --build-arg COARSE_RES=6 \
-#     --build-arg FINE_RES=9 \
+#     --build-arg RESOLUTION=8 \
 #     --build-arg GROUP_RES=3 \
-#     --build-arg VARIANCE_THRESHOLD=50.0 \
+#     --build-arg VARIANCE_THRESHOLD=5.0 \
 #     --target dem-data \
-#     -t wegylexy/h3dem:6-9-g3 \
+#     -t wegylexy/h3dem:r3-8 \
 #     .
 #
 # Consume:
-#   COPY --from=wegylexy/h3dem:6-9-g3 /data/dem /data/dem
-#   # files: /data/dem/dem-coarse-h3r6.h3dem  (global)
-#   #        /data/dem/{token}.h3dem           (fine groups, one per GROUP_RES cell)
+#   COPY --from=wegylexy/h3dem:r3-8 /data/dem /data/dem
+#   # file: /data/dem/dem-r3-8.h3dem  (~6 MB at σ ≥ 5 m)
 #
 # Migration from old S2 images:
-#   old wegylexy/s2dem:6-14_peak  →  COARSE_RES=6 FINE_RES=9 GROUP_RES=3,
-#                                    tag wegylexy/h3dem:6-9-g3
+#   old wegylexy/s2dem:6-14_peak  →  RESOLUTION=8 GROUP_RES=3,
+#                                    tag wegylexy/h3dem:r3-8
 # ══════════════════════════════════════════════════════════════════════════════
 FROM debian:bookworm-slim AS dem-data
-ARG COARSE_RES=6
-ARG FINE_RES=9
+ARG RESOLUTION=8
 ARG GROUP_RES=3
-ARG VARIANCE_THRESHOLD=50.0
+ARG VARIANCE_RESOLUTION=0
+ARG VARIANCE_THRESHOLD=0
 COPY --from=builder /build/target/release/h3dem /usr/local/bin/h3dem
 # Tiles are provided via: docker buildx build --build-context tiles=/path/to/tif-dir ...
 COPY --from=tiles . /src-tiles/
 RUN mkdir -p /data/dem \
     && h3dem dem /src-tiles /data/dem \
-       --coarse-resolution "${COARSE_RES}" \
-       --fine-resolution   "${FINE_RES}" \
-       --group-resolution  "${GROUP_RES}" \
-       --variance-threshold "${VARIANCE_THRESHOLD}" \
+       --resolution          "${RESOLUTION}" \
+       --group-resolution    "${GROUP_RES}" \
+       --variance-resolution "${VARIANCE_RESOLUTION}" \
+       --variance-threshold  "${VARIANCE_THRESHOLD}" \
     && rm -rf /src-tiles /usr/local/bin/h3dem
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Stage: runtime (default target)
 #
-# Minimal image with just the h3dem binary for on-demand data generation.
+# Minimal image with just the h3dem binary for on-demand data generation
+# and point queries.
 #
 #   docker build -t h3dem .
 #   docker run --rm \
 #     -v "$PWD/geoid-src:/data/geoid:ro" \
 #     -v "$PWD/output:/data/output" \
-#     h3dem geoid /data/geoid /data/output --geoid-resolution 3
+#     h3dem geoid /data/geoid /data/output --geoid-resolution 5
+#
+#   # Query elevations:
+#   docker run --rm \
+#     -v "$PWD/output:/data" \
+#     h3dem query /data/egm96-r5.h3g /data/dem-r3-8.h3dem \
+#       51.5074,-0.1278  48.8566,2.3522
 # ══════════════════════════════════════════════════════════════════════════════
 FROM debian:bookworm-slim
 COPY --from=builder /build/target/release/h3dem /usr/local/bin/h3dem

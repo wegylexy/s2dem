@@ -24,16 +24,33 @@ S2 cells at a given level are laid out on a Hilbert space-filling curve so
 their IDs are sequential.  Cell count = `(end_id - begin_id) / stride` —
 O(1) index, no auxiliary structure.
 
-### New format (`*.h3g`, `*.h3dem`) — 12-byte header
+### New format
+
+**Geoid (`*.h3g`)** — 12-byte header + flat u16 slot array:
 
 ```
 Offset  Size  Type   Field
      0     4  f32    value_offset
      4     4  f32    value_scale
-     8     1  u8     parent_res     — DEM: group resolution; geoid: 0
-     9     1  u8     child_res      — H3 resolution of stored cells
+     8     1  u8     parent_res   always 0
+     9     1  u8     child_res    H3 resolution of stored cells
     10     2  u16    padding (zero)
-    12   …    u16[]  slot array (fixed size, see below)
+    12   …    u16[]  slot array
+```
+
+**Combined DEM (`dem-r{G}-{D}.h3dem`)** — both layers in one file:
+
+```
+Header (16 bytes):
+  [0..4]   u32  magic = 0x4D443348  ("H3DM")
+  [5]      u8   group_res
+  [6]      u8   detail_res
+  [8..12]  u32  index_slots = 122 × 7^group_res
+  [12..16] u32  detail_count
+
+Group section: f32 offset + f32 scale + u16[] × index_slots
+Detail index:  u64[] × index_slots   (byte offsets, 0 = no detail)
+Detail blocks: per-group f32 offset + f32 scale + u16[] × 7^(detail_res−group_res)
 ```
 
 Values are **not** stored sequentially.  Each cell maps to a slot at a
@@ -57,12 +74,13 @@ and never queried (no valid `CellIndex` maps to them).
 
 #### Slot counts
 
-| File type | Slot count                     |
-|-----------|-------------------------------|
-| DEM       | `7^(child_res − parent_res)` per group file |
-| Geoid     | `122 × 7^child_res`  (one global file)      |
+| File | Slot count |
+|---|---|
+| Geoid | `122 × 7^child_res` |
+| DEM group layer | `122 × 7^group_res` (global) |
+| DEM detail block | `7^(detail_res − group_res)` per group |
 
-The geoid slot index additionally incorporates the base-cell number
+The geoid / group slot index additionally incorporates the base-cell number
 (bits 45–51 of the raw cell ID):
 `slot = base_cell × 7^res + child_slot_index(cell, 0, res)`
 
@@ -70,13 +88,17 @@ The geoid slot index additionally incorporates the base-cell number
 
 ## File naming
 
-| Mode   | Old name example         | New name example             |
-|--------|--------------------------|------------------------------|
-| Geoid  | `egm96-s7.s2g`           | `egm96-h3r5.h3g`             |
-| DEM    | `<s2token>.s2dem`        | `<h3token>.h3dem`            |
+| Mode   | Old name example         | New name example              |
+|--------|--------------------------|-------------------------------|
+| Geoid  | `egm96-s7.s2g`           | `egm96-r5.h3g`                |
+| DEM    | `<s2token>.s2dem` × N    | `dem-r3-8.h3dem`  (one file)  |
 
 S2 tokens are base-4 strings (e.g. `1/0313012`); H3 tokens are 15-digit hex
 strings (e.g. `83283475fffffff`).
+
+The old design stored one file per GROUP_RES cell.  The new design packs both the
+group (pre-scan) layer and the detail layer into a single indexed container —
+eliminating thousands of files at the cost of a ~327 KB index.
 
 ---
 
@@ -100,31 +122,33 @@ The compact format uses **direct bit extraction** — no HashMap, no scan:
 ```rust
 use h3dem::index::{child_slot_index, geoid_slot_index};
 
-// --- DEM lookup ---
-let parent = query_cell.parent(group_res)?;
-// open `{parent}.h3dem` (mmap), read 12-byte header
-let slot = child_slot_index(u64::from(query_cell), group_res_u8, child_res_u8);
-let byte_off = 12 + slot * 2;
-let raw = u16::from_le_bytes([mmap[byte_off], mmap[byte_off + 1]]);
-let metres = offset + scale * raw as f32;
+// --- Group layer (LOS pre-scan peak) ---
+let g_slot = geoid_slot_index(u64::from(group_cell), group_res_u8);
+let byte_off = /* header + group_hdr */ + g_slot * 2;
+let raw  = u16::from_le_bytes([mmap[byte_off], mmap[byte_off + 1]]);
+let peak = group_offset + group_scale * raw as f32;  // 0 = ocean
 
-// --- Geoid lookup ---
-// open `egm96-h3r{res}.h3g` (mmap), read 12-byte header
-let slot = geoid_slot_index(u64::from(query_cell), res_u8);
-let byte_off = 12 + slot * 2;
-let raw = u16::from_le_bytes([mmap[byte_off], mmap[byte_off + 1]]);
-let metres = offset + scale * raw as f32;
+// --- Detail layer ---
+let idx_off = /* detail_index_start */ + g_slot * 8;
+let block_off = u64::from_le_bytes(mmap[idx_off..idx_off+8]);  // 0 = no detail
+if block_off != 0 {
+    let d_slot  = child_slot_index(u64::from(detail_cell), group_res_u8, detail_res_u8);
+    let raw_off = block_off as usize + 8 + d_slot * 2;
+    let raw     = u16::from_le_bytes([mmap[raw_off], mmap[raw_off+1]]);
+    let elev    = d_offset + d_scale * raw as f32;  // 0 = flat
+}
 ```
 
-Or use the high-level reader which handles mmap lifecycle and LRU caching:
+Or use the high-level reader:
 
 ```rust
 use h3dem::{DemReader, GeoidReader};
 
-let dem = DemReader::new("./output", group_res, child_res, /*cache=*/64);
-let elev = dem.elevation_at(lat, lng)?;         // instant — no HashMap
-let geoid = GeoidReader::open("egm96-h3r4.h3g")?;
-let und = geoid.undulation_at(lat, lng)?;       // instant — no HashMap
+let dem   = DemReader::open("dem-r3-8.h3dem")?;
+let geoid = GeoidReader::open("egm96-r5.h3g")?;
+let peak  = dem.peak_at(lat, lng)?;           // group layer, O(1)
+let elev  = dem.elevation_at(lat, lng)?;      // detail → group fallback
+let und   = geoid.undulation_at(lat, lng)?;
 ```
 
 ---
@@ -135,30 +159,26 @@ Cell areas are averages; H3 hexagons are not perfectly uniform.
 
 | S2 level | S2 avg area   | H3 res | H3 avg area   | Notes                        |
 |----------|---------------|--------|---------------|------------------------------|
-|        5 | 83,019 km²    |      3 | 12,393 km²    | coarse grouping              |
+|        5 | 83,019 km²    |      3 | 12,393 km²    | DEM group layer (LOS pre-scan) |
 |        6 | 20,755 km²    |      3 | 12,393 km²    |                              |
 |        7 |  5,189 km²    |      3 | 12,393 km²    |                              |
 |        8 |  1,297 km²    |      4 |  1,770 km²    | closest match                |
-|        9 |    324 km²    |      5 |    252 km²    | closest match                |
+|        9 |    324 km²    |      5 |    252 km²    | geoid sampling               |
 |       10 |     81 km²    |      5 |    252 km²    |                              |
-|       11 |     20 km²    |      6 |     36 km²    |                              |
+|       11 |     20 km²    |      6 |     36 km²    | variance evaluation window   |
 |       12 |      5 km²    |      7 |    5.16 km²   | closest match                |
 |       13 |    1.3 km²    |      7 |    5.16 km²   |                              |
-|       14 |   0.32 km²    |      8 |    0.74 km²   |                              |
+|       14 |   0.32 km²    |      8 |    0.74 km²   | DEM detail layer (15″ source)|
 |       15 |   0.08 km²    |      9 |   0.105 km²   | closest match                |
 
 The area ratio between adjacent H3 resolutions is 7; between S2 levels it is 4.
-There is no perfect 1-to-1 mapping — choose the H3 resolution whose cell area
-best suits your application's precision requirement.
 
 ### Recommended replacements for common invocations
 
-| Old command                                          | New command                                                             |
-|------------------------------------------------------|-------------------------------------------------------------------------|
-| `s2dem g  ~/geoids      ~/out 7`                     | `h3dem geoid ~/geoids ~/out --resolution 5`                             |
-| `s2dem g  ~/geoids      ~/out 10`                    | `h3dem geoid ~/geoids ~/out --resolution 6`                             |
-| `s2dem dem ~/dem/15 ~/out 4 8`                       | `h3dem dem ~/dem/15 ~/out --group-resolution 3 --resolution 7`          |
-| `s2dem dem ~/dem/15 ~/out 5 12`                      | `h3dem dem ~/dem/15 ~/out --group-resolution 4 --resolution 8`          |
+| Old command | New command |
+|---|---|
+| `s2dem g  ~/geoids ~/out 7` | `h3dem geoid ~/geoids ~/out --resolution 5` |
+| `s2dem dem ~/dem/15 ~/out 4 8` | `h3dem dem ~/dem/15 ~/out --group-resolution 3 --resolution 8` |
 
 ---
 

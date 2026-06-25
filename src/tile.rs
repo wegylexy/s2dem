@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use std::io::{Read, Seek};
 use std::path::Path;
-use tiff::decoder::{Decoder, DecodingResult};
+use tiff::decoder::{Decoder, DecodingResult, Limits};
 use tiff::tags::Tag;
 
 const GEOTIFF_PIXEL_SCALE: u16 = 33550; // ModelPixelScaleTag
@@ -29,29 +29,42 @@ impl Tile {
     pub fn load(path: &Path) -> Result<Self> {
         let file =
             std::fs::File::open(path).with_context(|| format!("Opening {}", path.display()))?;
-        Self::from_reader(file)
+
+        // Derive geo fallback from the "15-X.tif" naming convention.
+        // 24 tiles (A–X) in a 4-row × 6-col grid, each 45° tall × 60° wide at 15".
+        let fallback = path.file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("15-"))
+            .and_then(|s| s.chars().next())
+            .filter(|c| c.is_ascii_uppercase())
+            .map(|c| {
+                let idx = (c as u8 - b'A') as usize;
+                let row = idx / 6;
+                let col = idx % 6;
+                (
+                    15.0 / 3600.0,               // dx: 15 arc-seconds per pixel
+                    15.0 / 3600.0,               // dy: 15 arc-seconds per pixel
+                    -180.0 + col as f64 * 60.0, // x0: lon of western edge
+                    90.0 - row as f64 * 45.0,   // y0: lat of northern edge
+                )
+            });
+
+        Self::from_reader(file, fallback)
     }
 
-    pub fn from_reader<R: Read + Seek>(reader: R) -> Result<Self> {
-        let mut dec = Decoder::new(reader).context("Creating TIFF decoder")?;
+    pub fn from_reader<R: Read + Seek>(reader: R, geo_fallback: Option<(f64, f64, f64, f64)>) -> Result<Self> {
+        let mut dec = Decoder::new(reader)
+            .context("Creating TIFF decoder")?
+            .with_limits(Limits::unlimited());
 
         let (w, h) = dec.dimensions().context("Reading TIFF dimensions")?;
 
-        // ModelPixelScaleTag: [scale_x, scale_y, scale_z]
-        let pss = get_f64_list(&mut dec, GEOTIFF_PIXEL_SCALE)
-            .context("Reading ModelPixelScaleTag (33550)")?;
-        anyhow::ensure!(pss.len() >= 2, "ModelPixelScaleTag needs at least 2 values");
-        let dx = pss[0]; // degrees/pixel east
-        let dy = pss[1]; // degrees/pixel south (positive)
-
-        // ModelTiepointTag: [px, py, pz, wx, wy, wz] for each tiepoint
-        let tps = get_f64_list(&mut dec, GEOTIFF_TIEPOINTS)
-            .context("Reading ModelTiepointTag (33922)")?;
-        anyhow::ensure!(tps.len() >= 6, "ModelTiepointTag needs at least 6 values");
-
-        // tps[0,1] = pixel location of the tiepoint, tps[3,4] = world (lon, lat)
-        let x0 = tps[3] - tps[0] * dx; // longitude at column 0
-        let y0 = tps[4] + tps[1] * dy; // latitude at row 0
+        // Try GeoTIFF tags first; fall back to caller-supplied geo if absent.
+        let (dx, dy, x0, y0) = match read_geo_tags(&mut dec) {
+            Ok((dx, dy, x0, y0)) => (dx, dy, x0, y0),
+            Err(_) => geo_fallback
+                .ok_or_else(|| anyhow::anyhow!("no GeoTIFF tags and no geo fallback provided"))?,
+        };
 
         let image = dec.read_image().context("Reading TIFF image data")?;
         let data: Vec<i16> = match image {
@@ -100,6 +113,24 @@ impl Tile {
             .max(get(y1, x0))
             .max(get(y1, x1))
     }
+}
+
+fn read_geo_tags<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<(f64, f64, f64, f64)> {
+    // ModelPixelScaleTag: [scale_x, scale_y, scale_z]
+    let pss = get_f64_list(dec, GEOTIFF_PIXEL_SCALE)
+        .context("Reading ModelPixelScaleTag (33550)")?;
+    anyhow::ensure!(pss.len() >= 2, "ModelPixelScaleTag needs at least 2 values");
+    let dx = pss[0];
+    let dy = pss[1];
+
+    // ModelTiepointTag: [px, py, pz, wx, wy, wz]
+    let tps = get_f64_list(dec, GEOTIFF_TIEPOINTS)
+        .context("Reading ModelTiepointTag (33922)")?;
+    anyhow::ensure!(tps.len() >= 6, "ModelTiepointTag needs at least 6 values");
+
+    let x0 = tps[3] - tps[0] * dx;
+    let y0 = tps[4] + tps[1] * dy;
+    Ok((dx, dy, x0, y0))
 }
 
 fn get_f64_list<R: Read + Seek>(dec: &mut Decoder<R>, tag_id: u16) -> Result<Vec<f64>> {
