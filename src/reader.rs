@@ -19,7 +19,7 @@ use memmap2::Mmap;
 use std::fs::File;
 
 use crate::index::{geoid_slot_count, geoid_slot_index};
-use crate::pack::DemFile;
+use crate::pack::{ChunkedDemFile, DemFile};
 
 // ---------------------------------------------------------------------------
 // Backing store — mmap for raw files, heap buffer for .zst files
@@ -254,4 +254,149 @@ impl DemReader {
 
     pub fn group_resolution(&self)  -> Resolution { self.group_res }
     pub fn detail_resolution(&self) -> Resolution { self.detail_res }
+}
+
+// ---------------------------------------------------------------------------
+// ChunkedDemReader — lazy-loading reader for v2 `.h3dem` files
+// ---------------------------------------------------------------------------
+
+/// DEM reader backed by a v2 chunked file.
+///
+/// The group peaks layer is always available.  Detail elevations are available
+/// only for chunks that have been explicitly loaded via [`load_region_km`] or
+/// [`load_for_cells`].
+///
+/// Typical client workflow:
+/// ```text
+/// let r = ChunkedDemReader::open("dem.h3dem")?;
+/// r.load_region_km(lat, lng, 150.0)?;   // load terrain within 150 km of site
+/// // ... LOS queries ...
+/// r.unload_all();                        // swap region when transceiver moves
+/// r.load_region_km(new_lat, new_lng, 150.0)?;
+/// ```
+///
+/// `ChunkedDemReader` is `Send + Sync`; share via `Arc`.
+pub struct ChunkedDemReader {
+    dem:        ChunkedDemFile,
+    group_res:  Resolution,
+    detail_res: Resolution,
+}
+
+impl ChunkedDemReader {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let dem = ChunkedDemFile::open(path.as_ref())?;
+        let group_res = Resolution::try_from(dem.group_res)
+            .map_err(|_| anyhow::anyhow!("corrupt DEM file: invalid group_res"))?;
+        let detail_res = Resolution::try_from(dem.detail_res)
+            .map_err(|_| anyhow::anyhow!("corrupt DEM file: invalid detail_res"))?;
+        Ok(ChunkedDemReader { dem, group_res, detail_res })
+    }
+
+    // -------------------------------------------------------------------------
+    // Region management
+    // -------------------------------------------------------------------------
+
+    /// Convert a radius in kilometres to a discrete H3 ring count at group resolution.
+    ///
+    /// Returned value `k` guarantees that `grid_disk(k)` covers all group cells
+    /// whose centres lie within `radius_km` of `center`.  Uses the average edge
+    /// length at group resolution as the conversion factor.
+    pub fn radius_km_to_ring(&self, radius_km: f64) -> u32 {
+        let edge_km = self.group_res.edge_length_km();
+        (radius_km / edge_km).ceil() as u32
+    }
+
+    /// Load all detail chunks within `radius_km` of the given lat/lng position.
+    ///
+    /// This is the primary region-loading API.  Internally converts the radius to
+    /// a discrete H3 ring count at group resolution.
+    ///
+    /// Returns the number of chunks newly loaded from disk.
+    pub fn load_region_km(&self, lat: f64, lng: f64, radius_km: f64) -> Result<usize> {
+        let center = LatLng::new(lat, lng).context("invalid lat/lng")?.to_cell(self.group_res);
+        let k = self.radius_km_to_ring(radius_km);
+        self.dem.load_for_cells(center.grid_disk_safe(k))
+    }
+
+    /// Low-level region loader — load all detail chunks within `k` H3 rings of
+    /// `center_group_cell`.  Prefer [`load_region_km`] for user-facing code.
+    pub fn load_region(&self, center_group_cell: CellIndex, k: u32) -> Result<usize> {
+        anyhow::ensure!(
+            center_group_cell.resolution() == self.group_res,
+            "center_group_cell must be at group resolution ({:?})", self.group_res,
+        );
+        self.dem.load_for_cells(center_group_cell.grid_disk_safe(k))
+    }
+
+    /// Load detail chunks for an explicit set of group-resolution cells.
+    pub fn load_for_cells(
+        &self,
+        cells: impl IntoIterator<Item = CellIndex>,
+    ) -> Result<usize> {
+        self.dem.load_for_cells(cells)
+    }
+
+    /// Unload the detail chunk for a single group cell.
+    pub fn unload_chunk(&self, group_cell: CellIndex) -> bool {
+        self.dem.unload_chunk(group_cell)
+    }
+
+    /// Unload all detail chunks, freeing their RAM.
+    pub fn unload_all(&self) {
+        self.dem.unload_all();
+    }
+
+    /// Number of detail chunks currently held in RAM.
+    pub fn loaded_chunk_count(&self) -> usize {
+        self.dem.loaded_chunk_count()
+    }
+
+    // -------------------------------------------------------------------------
+    // Group layer (always available)
+    // -------------------------------------------------------------------------
+
+    /// Max-peak elevation for the group cell containing (lat °, lng °).
+    ///
+    /// Returns `None` for ocean.  O(1).  No chunk load required.
+    pub fn peak_at(&self, lat: f64, lng: f64) -> Result<Option<f32>> {
+        let cell = LatLng::new(lat, lng).context("invalid lat/lng")?.to_cell(self.group_res);
+        Ok(self.dem.group_peak(cell))
+    }
+
+    pub fn peak_at_cell(&self, group_cell: CellIndex) -> Option<f32> {
+        self.dem.group_peak(group_cell)
+    }
+
+    // -------------------------------------------------------------------------
+    // Detail layer (requires chunk to be loaded first)
+    // -------------------------------------------------------------------------
+
+    /// Elevation at (lat °, lng °): detail layer if the chunk is loaded and has
+    /// data, otherwise falls back to the group peak.
+    pub fn elevation_at(&self, lat: f64, lng: f64) -> Result<Option<f32>> {
+        let detail_cell = LatLng::new(lat, lng)
+            .context("invalid lat/lng")?
+            .to_cell(self.detail_res);
+        self.elevation_at_cell(detail_cell)
+    }
+
+    pub fn elevation_at_cell(&self, detail_cell: CellIndex) -> Result<Option<f32>> {
+        let group_parent = detail_cell
+            .parent(self.group_res)
+            .ok_or_else(|| anyhow::anyhow!("detail_res ≤ group_res"))?;
+        if let Some(v) = self.dem.detail_elev(detail_cell, group_parent) {
+            return Ok(Some(v));
+        }
+        Ok(self.dem.group_peak(group_parent))
+    }
+
+    // -------------------------------------------------------------------------
+    // Accessors
+    // -------------------------------------------------------------------------
+
+    pub fn group_resolution(&self)      -> Resolution { self.group_res }
+    pub fn detail_resolution(&self)     -> Resolution { self.detail_res }
+    pub fn total_chunk_count(&self)     -> usize      { self.dem.total_chunk_count() }
+    /// Uncompressed size of one detail chunk in bytes.
+    pub fn chunk_raw_bytes(&self)       -> usize      { 8 + self.dem.slots_per_grp * 2 }
 }

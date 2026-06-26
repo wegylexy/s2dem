@@ -3,6 +3,9 @@
 # Usage: ./compress.sh [directory]
 #   directory defaults to the current working directory.
 #
+# NOTE: This script is for v1 files only.  v2 files (--chunked) are already
+# self-compressed and do NOT need this step.
+#
 # Input files (*.h3dem, *.h3g) are replaced by *.h3dem.zst / *.h3g.zst.
 # The Rust reader accepts both raw and .zst paths transparently.
 

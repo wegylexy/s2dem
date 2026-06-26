@@ -58,14 +58,78 @@ h3dem geoid ~/geoids ~/output --geoid-resolution 5
 
 ### Generate DEM file
 
+**v1 — monolithic (default, server-side)**
+
+```sh
+h3dem dem ~/dem/15 ~/output \
+  --resolution 8 \
+  --group-resolution 3
+# writes ~/output/dem-r3-8.h3dem  (~473 MB, all land)
+# writes ~/output/dem-meta.tsv    (per-group variance metadata)
+#
+# Compress for storage/distribution (requires system zstd):
+./compress.sh ~/output          # adds .zst, removes raw file
+```
+
+**v2 — chunked, self-compressed (client-side partial loading)**
+
 ```sh
 h3dem dem ~/dem/15 ~/output \
   --resolution 8 \
   --group-resolution 3 \
-  --variance-threshold 5.0
-# writes ~/output/dem-r3-8.h3dem  (~6 MB after σ ≥ 5 m trim)
-# writes ~/output/dem-meta.tsv    (per-group variance metadata)
+  --chunked \
+  --zstd-level 19
+# writes ~/output/dem-r3-8.h3dem  (~257 MB, all land, self-compressed at zstd-19)
+# No external zstd pass needed — compression is built into the format.
+# Use --zstd-level 3 for fast iteration (~310 MB, same data, ~10× faster build).
 ```
+
+v2 at zstd-19 is slightly smaller than v1+zstd-19 (257 MB vs 260 MB) despite
+independent per-chunk compression, because terrain blocks are spatially coherent
+and compress well in isolation.  Level 22 gives marginally smaller files but is
+impractically slow; level 19 is the recommended sweet spot.
+
+### Client-side usage (v2)
+
+```rust
+use h3dem::ChunkedDemReader;
+
+let dem = ChunkedDemReader::open("/data/dem/dem-r3-8.h3dem")?;
+
+// Register a transceiver — load terrain within 150 km (~1.1 MB RAM):
+dem.load_region_km(lat, lng, 150.0)?;
+
+// LOS queries run purely in-process, no server round-trip:
+let terrain_m: Option<f32> = dem.elevation_at(target_lat, target_lng)?;
+
+// Move the transceiver — swap to the new region:
+dem.unload_all();
+dem.load_region_km(new_lat, new_lng, 150.0)?;
+```
+
+### Benchmark
+
+```sh
+# Raw elevation query throughput (upper-bound reference)
+h3dem bench dem-r3-8.h3dem --mode cached --radius 740 --center "51.5074,-0.1278"
+h3dem bench dem-r3-8.h3dem --mode global
+
+# LOS trace benchmark — pairs pre-filtered to combined radio horizon
+h3dem bench dem-r3-8.h3dem --mode cached --radius 900 --center "51.5074,-0.1278" \
+  --los --observer-alt 10668 --target-alt 10668
+h3dem bench dem-r3-8.h3dem --mode global --los --observer-alt 10668 --target-alt 10668
+```
+
+On an idle consumer desktop (v2 zstd-3, FL350 both ends): **~3,086 LOS traces/sec**
+single-threaded, with earth-bulge correction at 0.531 km step.  The program prints
+a K-nearest active-transceiver capacity table — K=3 supports ~2,000 transceivers
+on one server thread at 1 Hz; K=6 supports ~1,000.  Client-side offloading removes
+the server ceiling entirely (each transceiver uses its own core, O(K) work per cycle).
+
+Run one `ChunkedDemReader` per transceiver thread; each holds its own region with no lock contention.
+
+See [SPEC.md §10–12](SPEC.md) for radio horizon formulae, full capacity tables, server vs
+client architecture, and the event-driven K-nearest update strategy.
 
 ### Analyze and trim
 
@@ -197,59 +261,36 @@ fn main() -> anyhow::Result<()> {
 
 ### Geoid (`.h3g`)
 
-12-byte little-endian header + flat u16 slot array.
+12-byte little-endian header + flat u16 slot array.  See [SPEC.md](SPEC.md) for full layout.
 
-```
-Offset  Size  Field
-     0     4  f32 value_offset   metres
-     4     4  f32 value_scale    metres per u16 step
-     8     1  u8  parent_res     always 0
-     9     1  u8  child_res      H3 resolution
-    10     2  u16 padding (zero)
-    12   …   u16[]               geoid_slot_index(cell, child_res) → slot
-```
+### Combined DEM (`.h3dem`) — two versions
 
-### Combined DEM (`.h3dem`)
+The file extension and magic number (`H3DM`) are the same for both versions.
+Version is identified by the byte at offset 4 (`1` = v1, `2` = v2).
 
-Single file containing both the group (pre-scan) layer and the detail layer.
+**v1** (default): monolithic — 16-byte header, flat group array, detail index, detail blocks
+in slot order.  Designed for server-side mmap use.  Compress externally with `./compress.sh`.
 
-```
-Header (16 bytes, little-endian):
-  [0..4]   u32  magic = 0x4D443348  ("H3DM")
-  [4]      u8   version = 1
-  [5]      u8   group_res     — LOS pre-scan resolution (default 3)
-  [6]      u8   detail_res    — fine terrain resolution (default 8)
-  [7]      u8   padding
-  [8..12]  u32  index_slots   = 122 × 7^group_res
-  [12..16] u32  detail_count  — groups with detail blocks
+**v2** (`--chunked`): each detail block is an independent zstd frame.  32-byte header,
+group peaks frame, N chunk frames, flat Chunk TOC, 16-byte footer.  Self-compressed —
+no external zstd step needed.  Designed for client-side partial loading via `ChunkedDemReader`.
 
-Group section (immediately after header):
-  [0..4]   f32  group_value_offset  (shared across all group cells)
-  [4..8]   f32  group_value_scale
-  [8..]    u16  × index_slots       — max peak per group cell (0 = ocean)
-                Slot: geoid_slot_index(group_cell, group_res)
+See [SPEC.md §4](SPEC.md) for byte-level layout of both versions.
 
-Detail index (immediately after group section):
-  u64  × index_slots  — byte offset from file start to detail block (0 = no detail)
+### File sizes (group_res=3, detail_res=8, all land)
 
-Detail blocks (one per bumpy group, in slot order):
-  [0..4]  f32  detail_value_offset
-  [4..8]  f32  detail_value_scale
-  [8..]   u16  × 7^(detail_res − group_res)  — fine elevations (0 = flat/ocean)
-               Slot: child_slot_index(detail_cell, group_res, detail_res)
-```
+| File | Threshold | Size |
+|---|---|---|
+| `dem-r3-8.h3dem` (v1, raw) | σ ≥ 0 | ~473 MB |
+| `dem-r3-8.h3dem.zst` (v1, zstd -19) | σ ≥ 0 | **260 MB** |
+| `dem-r3-8.h3dem` (v2, zstd-3) | σ ≥ 0 | 310 MB |
+| `dem-r3-8.h3dem` (v2, zstd-19) | σ ≥ 0 | **257 MB** |
+| `egm96-r5.h3g` (raw) | — | ~4 MB |
+| `egm96-r5.h3g.zst` (zstd -19) | — | ~3.6 MB |
 
-### File sizes (defaults: group_res=3, detail_res=8, σ ≥ 5 m)
-
-| Component | Size |
-|---|---|
-| Geoid (res 5) | ~4 MB |
-| DEM group layer (res 3, 41,846 slots) | ~82 KB |
-| DEM detail index (41,846 × 8 B) | ~327 KB |
-| DEM detail data (~167 groups × 33 KB/group) | ~5.5 MB |
-| **DEM total** | **~6 MB** |
-
-All land at detail_res=8 (threshold=0): ~411 MB.
+v2 at zstd-19 (257 MB) is the smallest single at-rest file — 1% smaller than
+v1+zstd-19 despite per-chunk independent compression, because terrain blocks
+compress well in isolation at level 19.  Use level 3 for fast dev iteration.
 
 ---
 

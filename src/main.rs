@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -74,6 +75,13 @@ enum Commands {
         /// Raise only when targeting a specific file-size budget (see `h3dem analyze`).
         #[arg(long, default_value = "0")]
         variance_threshold: f32,
+        /// Write a v2 chunked file (independently-compressed per-group frames) instead
+        /// of the default v1 monolithic format.  Required for client-side partial loading.
+        #[arg(long)]
+        chunked: bool,
+        /// zstd compression level for --chunked output (1–22, default 3).
+        #[arg(long, default_value = "3")]
+        zstd_level: i32,
     },
 
     /// Print a variance-vs-size analysis report for the DEM file.
@@ -145,6 +153,74 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+
+    /// Benchmark elevation lookup throughput.
+    ///
+    /// Two modes:
+    ///   cached  — load terrain within a radius around one site, then hammer queries
+    ///             inside that region.  Simulates a client doing LOS near its transceiver.
+    ///   global  — load all chunks (v2) or mmap the full file (v1), then query globally
+    ///             random coordinates.  Represents a server answering any client.
+    ///
+    /// Single-threaded; one core per transceiver is the intended client model.
+    Bench {
+        /// Path to the DEM file (v1 raw, v1.zst, or v2 chunked)
+        dem: PathBuf,
+        /// Benchmark mode
+        #[arg(long, value_enum, default_value = "cached")]
+        mode: BenchMode,
+        /// Terrain radius to load (km).  Only used in cached mode.
+        /// Larger radius = more RAM but fewer cache misses at the region edge.
+        #[arg(long, default_value = "150")]
+        radius: f64,
+        /// Center position for cached mode (lat,lng decimal degrees)
+        #[arg(long, default_value = "51.5074,-0.1278")]
+        center: String,
+        /// Benchmark duration in seconds (not counting warmup)
+        #[arg(long, default_value = "5")]
+        duration: f64,
+        /// Warmup duration in seconds (queries run but are not counted)
+        #[arg(long, default_value = "1")]
+        warmup: f64,
+        /// Random seed for reproducible coordinate generation
+        #[arg(long, default_value = "42")]
+        seed: u64,
+        /// Simulate LOS ray traces instead of bare elevation queries.
+        /// Pre-generates pairs within the combined radio horizon; all pairs get a full
+        /// terrain walk with earth-bulge correction.  Requires --mode cached.
+        #[arg(long)]
+        los: bool,
+        /// Observer altitude in metres for LOS mode (default 10 668 = FL350).
+        #[arg(long, default_value = "10668")]
+        observer_alt: f64,
+        /// Target altitude in metres for LOS mode (default 10 668 = FL350).
+        #[arg(long, default_value = "10668")]
+        target_alt: f64,
+        /// Maximum terrain steps per LOS trace (0 = unlimited).
+        /// When a pair's distance exceeds max_steps × step_km, the step is widened
+        /// so the trace uses exactly max_steps lookups.  Mirrors the C++ heuristic.
+        #[arg(long, default_value = "2048")]
+        max_steps: usize,
+        /// Synthetic terrain bonus (m) added to each elevation sample to compensate
+        /// for sub-resolution ground features (vegetation, buildings) absent from the
+        /// 30 m DEM.  Applied only when the lower transceiver is below --clutter-agl.
+        /// Ported from the original S2 implementation's ground-proximity correction.
+        #[arg(long, default_value = "0.0")]
+        ground_clutter: f64,
+        /// AGL threshold (m) below which ground clutter scales in linearly.
+        /// At AGL = 0 the full --ground-clutter penalty applies; at AGL ≥ this value,
+        /// penalty is zero.
+        #[arg(long, default_value = "300.0")]
+        clutter_agl: f64,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum BenchMode {
+    /// Load terrain within a radius, query only that region (client-side scenario)
+    Cached,
+    /// Load all chunks / mmap full file, query globally random coordinates
+    Global,
 }
 
 // ---------------------------------------------------------------------------
@@ -284,7 +360,7 @@ fn main() -> Result<()> {
             run_geoid(&geoid_dir, &output_dir, res)
         }
         Commands::Dem { tile_dir, output_dir, resolution, group_resolution,
-                         variance_resolution, variance_threshold } => {
+                         variance_resolution, variance_threshold, chunked, zstd_level } => {
             if resolution <= group_resolution {
                 bail!("--resolution must be greater than --group-resolution");
             }
@@ -303,7 +379,7 @@ fn main() -> Result<()> {
                 .map_err(|_| anyhow::anyhow!("invalid --group-resolution"))?;
             let variance_res = Resolution::try_from(var_res_u8)
                 .map_err(|_| anyhow::anyhow!("invalid --variance-resolution"))?;
-            run_dem(&tile_dir, &output_dir, group_res, detail_res, variance_res, variance_threshold)
+            run_dem(&tile_dir, &output_dir, group_res, detail_res, variance_res, variance_threshold, chunked, zstd_level)
         }
         Commands::Analyze { dem_dir } => run_analyze(&dem_dir),
         Commands::Query { geoid, dem, tiles, resolution, points } => {
@@ -318,6 +394,9 @@ fn main() -> Result<()> {
                 (None, None) => bail!("specify --max-size or --min-variance"),
             };
             run_trim(&dem_dir, threshold, dry_run)
+        }
+        Commands::Bench { dem, mode, radius, center, duration, warmup, seed, los, observer_alt, target_alt, max_steps, ground_clutter, clutter_agl } => {
+            run_bench(&dem, mode, radius, &center, duration, warmup, seed, los, observer_alt, target_alt, max_steps, ground_clutter, clutter_agl)
         }
     }
 }
@@ -408,6 +487,8 @@ fn run_dem(
     detail_res:         Resolution,
     variance_res:       Resolution,
     variance_threshold: f32,
+    chunked:            bool,
+    zstd_level:         i32,
 ) -> Result<()> {
     fs::create_dir_all(output_dir).context("Creating output directory")?;
 
@@ -511,8 +592,9 @@ fn run_dem(
         land_results.len(), n_detail);
 
     let dem_groups: Vec<pack::DemGroupData> = land_results.iter().map(|r| {
-        let slot_index = index::geoid_slot_index(u64::from(r.group_cell), group_res_u8);
-        let group_raw  = encode_dem(r.group_peak, global_min, group_scale);
+        let group_cell_raw = u64::from(r.group_cell);
+        let slot_index     = index::geoid_slot_index(group_cell_raw, group_res_u8);
+        let group_raw      = encode_dem(r.group_peak, global_min, group_scale);
         let detail = if !r.detail_slots.is_empty() {
             Some(pack::DemDetailData {
                 value_offset: r.detail_offset,
@@ -522,13 +604,27 @@ fn run_dem(
         } else {
             None
         };
-        pack::DemGroupData { slot_index, group_raw, detail }
+        pack::DemGroupData { group_cell_raw, slot_index, group_raw, detail }
     }).collect();
 
     let dem_name = dem_filename(group_res_u8, detail_res_u8);
     let dem_path = output_dir.join(&dem_name);
-    pack::write_dem(&dem_path, group_res_u8, detail_res_u8, group_offset, group_scale, &dem_groups)
-        .context("Writing DEM file")?;
+    if chunked {
+        let n_chunks = dem_groups.iter().filter(|g| g.detail.is_some()).count();
+        pack::write_dem_chunked(
+            &dem_path, group_res_u8, detail_res_u8, group_offset, group_scale,
+            &dem_groups, zstd_level,
+            |done, total| {
+                if done % 500 == 0 || done == total {
+                    eprintln!("  Compressing chunks… {done}/{total}");
+                }
+            },
+        ).context("Writing chunked DEM file")?;
+        let _ = n_chunks;
+    } else {
+        pack::write_dem(&dem_path, group_res_u8, detail_res_u8, group_offset, group_scale, &dem_groups)
+            .context("Writing DEM file")?;
+    }
 
     let dem_bytes = fs::metadata(&dem_path).map(|m| m.len()).unwrap_or(0);
     eprintln!("Wrote {} → {}", format_size(dem_bytes as usize), dem_path.display());
@@ -562,6 +658,53 @@ fn parse_latlon(s: &str) -> Option<(f64, f64)> {
     Some((lat, lng))
 }
 
+/// Peek at byte 4 of a DEM file to get the version byte.
+fn dem_version(path: &Path) -> Result<u8> {
+    use std::io::Read;
+    let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hdr = [0u8; 5];
+    f.read_exact(&mut hdr).context("read version byte")?;
+    Ok(hdr[4])
+}
+
+/// Unified DEM query source — handles both v1 (monolithic) and v2 (chunked) files.
+enum DemSource {
+    V1(h3dem::DemReader),
+    V2(h3dem::ChunkedDemReader),
+}
+
+impl DemSource {
+    fn open(path: &Path) -> Result<Self> {
+        match dem_version(path)? {
+            1 => Ok(DemSource::V1(h3dem::DemReader::open(path)?)),
+            2 => {
+                let r = h3dem::ChunkedDemReader::open(path)?;
+                // For CLI query: load all chunks so every point is answerable.
+                let all_cells: Vec<CellIndex> = CellIndex::base_cells()
+                    .flat_map(|b| b.children(r.group_resolution()))
+                    .collect();
+                r.load_for_cells(all_cells)?;
+                Ok(DemSource::V2(r))
+            }
+            v => anyhow::bail!("unsupported DEM file version: {v}"),
+        }
+    }
+
+    fn peak_at(&self, lat: f64, lng: f64) -> Result<Option<f32>> {
+        match self {
+            DemSource::V1(r) => r.peak_at(lat, lng),
+            DemSource::V2(r) => r.peak_at(lat, lng),
+        }
+    }
+
+    fn elevation_at(&self, lat: f64, lng: f64) -> Result<Option<f32>> {
+        match self {
+            DemSource::V1(r) => r.elevation_at(lat, lng),
+            DemSource::V2(r) => r.elevation_at(lat, lng),
+        }
+    }
+}
+
 fn run_query(
     geoid_path: Option<&Path>,
     dem_path:   Option<&Path>,
@@ -569,7 +712,7 @@ fn run_query(
     res:        Resolution,
     points:     Vec<String>,
 ) -> Result<()> {
-    use h3dem::{DemReader, GeoidReader};
+    use h3dem::GeoidReader;
     use std::io::{self, BufRead};
 
     anyhow::ensure!(
@@ -578,7 +721,7 @@ fn run_query(
     );
 
     let geoid = geoid_path.map(GeoidReader::open).transpose()?;
-    let dem   = dem_path  .map(DemReader::open)  .transpose()?;
+    let dem   = dem_path  .map(DemSource::open)  .transpose()?;
     let tiles = tile_dir  .map(load_tiles);
 
     // Build header dynamically
@@ -818,14 +961,15 @@ fn run_trim(dem_dir: &Path, target: TrimTarget, dry_run: bool) -> Result<()> {
     let new_dem_groups: Vec<pack::DemGroupData> = CellIndex::base_cells()
         .flat_map(|b| b.children(group_res_val))
         .filter_map(|cell| {
-            let slot_index = index::geoid_slot_index(u64::from(cell), config.group_res);
+            let group_cell_raw = u64::from(cell);
+            let slot_index     = index::geoid_slot_index(group_cell_raw, config.group_res);
             let &group_raw = slot_to_raw.get(&slot_index)?; // None = ocean → skip
             let detail = if keep_slots.contains(&slot_index) {
                 dem.extract_detail(cell)
             } else {
                 None
             };
-            Some(pack::DemGroupData { slot_index, group_raw, detail })
+            Some(pack::DemGroupData { group_cell_raw, slot_index, group_raw, detail })
         })
         .collect();
 
@@ -841,4 +985,575 @@ fn run_trim(dem_dir: &Path, target: TrimTarget, dry_run: bool) -> Result<()> {
         to_remove.len(), format_size(removed_bytes));
     println!("Kept {} detail groups — {} total.", to_keep.len(), format_size(kept_size));
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Bench subcommand
+// ---------------------------------------------------------------------------
+
+/// Fast non-cryptographic PRNG (xorshift64).
+struct Xorshift64(u64);
+
+impl Xorshift64 {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    /// Uniform f64 in [0, 1).
+    fn next_f64(&mut self) -> f64 {
+        (self.next() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+    }
+}
+
+/// Compute percentile of a sorted slice (0.0 = min, 100.0 = max).
+fn percentile(sorted: &[f64], pct: f64) -> f64 {
+    if sorted.is_empty() { return 0.0; }
+    let i = (pct / 100.0 * sorted.len() as f64) as usize;
+    sorted[i.min(sorted.len() - 1)]
+}
+
+/// Great-circle distance in km (haversine).
+fn haversine_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
+    const R: f64 = 6_371.0;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlng = (lng2 - lng1).to_radians();
+    let a = (dlat * 0.5).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlng * 0.5).sin().powi(2);
+    2.0 * R * a.sqrt().asin()
+}
+
+/// Single-end radio horizon in km for altitude `h_m` metres.
+///
+/// Uses k = 4/3 effective earth radius (standard tropospheric refraction, ITU-R P.526).
+/// Applicable to VHF and above: d = sqrt(2 * k * R * h) = 4.12 * sqrt(h_m) km.
+fn radio_horizon_km(h_m: f64) -> f64 {
+    const R_EFF: f64 = 6_371.0 * 4.0 / 3.0; // 8 495 km
+    (2.0 * R_EFF * h_m * 1e-3).sqrt()
+}
+
+/// Two-pass LOS walk: coarse group-layer pre-scan, fine detail only when needed.
+///
+/// **Pass 1 — coarse:** steps at `group_step_km` (group-layer edge, ~69 km at res 3).
+/// Each coarse segment is tested against its group-layer *peak* (the maximum terrain
+/// across all detail cells in that H3 group cell).  The ray clearance function
+/// f(t) = LOS_alt(t) − bulge(t) is convex in t, so its minimum over any segment
+/// [t_lo, t_hi] is at one of the endpoints — no approximation.  If the peak is
+/// below this guaranteed minimum, the entire segment is skipped without any detail
+/// lookups.  At FL350 nearly every group clears, reducing a 1,845-step trace to
+/// ~12 coarse checks.
+///
+/// **Pass 2 — fine:** only for segments that are not cleared by the coarse gate,
+/// steps at `detail_step_km` (detail-layer edge).  `max_steps` caps the fine steps
+/// per segment (0 = unlimited, natural bound = ceil(group_step / detail_step) ≈ 150).
+///
+/// `clutter_m`: synthetic terrain bonus for sub-resolution ground features (see
+/// ground proximity cheat).  Applied in both passes.
+fn los_walk(
+    peak_fn:       &dyn Fn(f64, f64) -> Option<f32>,  // group layer max peak
+    elev_fn:       &dyn Fn(f64, f64) -> Option<f32>,  // detail layer elevation
+    lat1: f64, lng1: f64, alt1_m: f64,
+    lat2: f64, lng2: f64, alt2_m: f64,
+    dist_km: f64,
+    detail_step_km: f64,
+    group_step_km:  f64,
+    max_steps:      usize,
+    clutter_m:      f64,
+) -> bool {
+    if dist_km <= 0.0 { return true; }
+
+    const R_EFF_M: f64 = 6_371_000.0 * 4.0 / 3.0;
+    let dist_m = dist_km * 1_000.0;
+
+    // Clearance at parametric position t: LOS altitude minus earth bulge.
+    // f(t) is convex → min over [t_lo, t_hi] is at one of the two endpoints.
+    let clearance = |t: f64| -> f64 {
+        let los_m   = alt1_m * (1.0 - t) + alt2_m * t;
+        let bulge_m = dist_m * dist_m * t * (1.0 - t) / (2.0 * R_EFF_M);
+        los_m - bulge_m
+    };
+
+    let coarse_n = ((dist_km / group_step_km).ceil() as usize).max(1);
+
+    for ci in 0..coarse_n {
+        let t_lo = ci as f64 / coarse_n as f64;
+        let t_hi = (ci + 1) as f64 / coarse_n as f64;
+
+        // Coarse gate: segment is clear if the group peak (max terrain in the H3
+        // group cell) is below the minimum ray clearance over this segment.
+        // Because f(t) is convex, the minimum is at one of the segment endpoints.
+        let min_clearance = clearance(t_lo).min(clearance(t_hi));
+        let t_mid = (t_lo + t_hi) * 0.5;
+        let lat_m = lat1 + t_mid * (lat2 - lat1);
+        let lng_m = lng1 + t_mid * (lng2 - lng1);
+        if let Some(peak) = peak_fn(lat_m, lng_m) {
+            if (peak as f64 + clutter_m) <= min_clearance {
+                continue; // entire group guaranteed clear — skip all detail steps
+            }
+        }
+
+        // Fine pass: check detail elevations within this coarse segment.
+        let seg_km   = (t_hi - t_lo) * dist_km;
+        let fine_nat = (seg_km / detail_step_km).ceil() as usize;
+        let fine_n   = if max_steps > 0 { fine_nat.min(max_steps) } else { fine_nat };
+
+        for fi in 0..fine_n {
+            // Sample at the centre of each fine sub-step (avoids re-checking endpoints).
+            let t = t_lo + (fi as f64 + 0.5) / fine_n as f64 * (t_hi - t_lo);
+            if t <= 0.0 || t >= 1.0 { continue; }
+            let lat = lat1 + t * (lat2 - lat1);
+            let lng = lng1 + t * (lng2 - lng1);
+            if let Some(terrain_m) = elev_fn(lat, lng) {
+                if terrain_m as f64 + clutter_m > clearance(t) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn run_bench(
+    dem_path:        &Path,
+    mode:            BenchMode,
+    radius_km:       f64,
+    center:          &str,
+    duration_s:      f64,
+    warmup_s:        f64,
+    seed:            u64,
+    los:             bool,
+    observer_alt_m:  f64,
+    target_alt_m:    f64,
+    max_steps:       usize,
+    ground_clutter:  f64,
+    clutter_agl:     f64,
+) -> Result<()> {
+    use h3dem::ChunkedDemReader;
+
+    const BATCH: usize = 1_000;   // queries per timing sample
+    const POOL:  usize = 1_000_000; // pre-generated coordinate pool
+
+    let version = dem_version(dem_path)?;
+
+    // -------------------------------------------------------------------------
+    // Open reader and load chunks
+    // -------------------------------------------------------------------------
+
+    // Two-pass LOS needs separate peak_fn (group layer) and elev_fn (detail layer).
+    // Use Arc so both closures can share the reader without lifetime issues.
+    type QueryFn = Box<dyn Fn(f64, f64) -> Option<f32>>;
+    let (peak_fn, elev_fn, description, detail_edge_km, group_edge_km):
+        (QueryFn, QueryFn, String, f64, f64) = match version {
+        1 => {
+            use h3dem::DemReader;
+            use std::sync::Arc;
+            let r = Arc::new(DemReader::open(dem_path)?);
+            let file_bytes = std::fs::metadata(dem_path)?.len();
+            let detail_edge_km = r.detail_resolution().edge_length_km();
+            let group_edge_km  = r.group_resolution().edge_length_km();
+            let desc = format!(
+                "v1 (mmap, {}, all terrain memory-mapped)",
+                format_size(file_bytes as usize)
+            );
+            let rp = Arc::clone(&r);
+            let re = r;
+            (
+                Box::new(move |lat, lng| rp.peak_at(lat, lng).ok().flatten()),
+                Box::new(move |lat, lng| re.elevation_at(lat, lng).ok().flatten()),
+                desc, detail_edge_km, group_edge_km,
+            )
+        }
+        2 => {
+            use std::sync::Arc;
+            let r = Arc::new(ChunkedDemReader::open(dem_path)?);
+            let total = r.total_chunk_count();
+            let chunk_bytes = r.chunk_raw_bytes();
+            let group_edge_km  = r.group_resolution().edge_length_km();
+            let detail_edge_km = r.detail_resolution().edge_length_km();
+
+            let (_loaded, desc) = match mode {
+                BenchMode::Cached => {
+                    let (clat, clng) = parse_latlon(center)
+                        .ok_or_else(|| anyhow::anyhow!("invalid --center: {center}"))?;
+                    eprint!("Loading terrain within {radius_km:.0} km of {clat:.4},{clng:.4}… ");
+                    let n = r.load_region_km(clat, clng, radius_km)?;
+                    let k = r.radius_km_to_ring(radius_km);
+                    let ram_kb = n * chunk_bytes / 1024;
+                    eprintln!("{n} chunks loaded ({ram_kb} KB RAM)");
+                    let d = format!(
+                        "v2 cached: {n}/{total} chunks, {radius_km:.0} km radius \
+                        ({k} H3 ring @ {group_edge_km:.0} km/cell), {ram_kb} KB RAM"
+                    );
+                    (n, d)
+                }
+                BenchMode::Global => {
+                    eprint!("Loading all {total} chunks… ");
+                    let all: Vec<CellIndex> = CellIndex::base_cells()
+                        .flat_map(|b| b.children(r.group_resolution()))
+                        .collect();
+                    let n = r.load_for_cells(all)?;
+                    let ram_mb = n * chunk_bytes / (1024 * 1024);
+                    eprintln!("{n} chunks loaded ({ram_mb} MB RAM)");
+                    let d = format!(
+                        "v2 global: {n}/{total} chunks, {ram_mb} MB RAM"
+                    );
+                    (n, d)
+                }
+            };
+            let rp = Arc::clone(&r);
+            let re = r;
+            (
+                Box::new(move |lat, lng| rp.peak_at(lat, lng).ok().flatten()),
+                Box::new(move |lat, lng| re.elevation_at(lat, lng).ok().flatten()),
+                desc, detail_edge_km, group_edge_km,
+            )
+        }
+        v => anyhow::bail!("unsupported DEM version: {v}"),
+    };
+
+    // -------------------------------------------------------------------------
+    // Pre-generate coordinate pool
+    // -------------------------------------------------------------------------
+
+    let mut rng = Xorshift64(seed.max(1));
+
+    let (clat, clng) = parse_latlon(center)
+        .ok_or_else(|| anyhow::anyhow!("invalid --center: {center}"))?;
+
+    let combined_horizon_km = radio_horizon_km(observer_alt_m) + radio_horizon_km(target_alt_m);
+
+    // `obs_pool` is Some only for global LOS, where the observer position varies.
+    // For cached LOS the observer is always (clat, clng).
+    // For non-LOS modes obs_pool is None and coords are single query points.
+    let (coords, obs_pool): (Vec<(f64, f64)>, Option<Vec<(f64, f64)>>) = if los {
+        match mode {
+            BenchMode::Cached => {
+                // Fixed observer; pool of targets within combined horizon.
+                if radius_km < combined_horizon_km {
+                    eprintln!(
+                        "Warning: --radius {radius_km:.0} km < combined radio horizon \
+                         {combined_horizon_km:.0} km; LOS pool limited to loaded terrain."
+                    );
+                }
+                let max_km = radius_km.min(combined_horizon_km);
+                let spread_deg = max_km / 111.0 * 1.1;
+                let mut tgts = Vec::with_capacity(POOL);
+                let mut cands = 0usize;
+                while tgts.len() < POOL {
+                    cands += 1;
+                    if cands > POOL * 20 {
+                        anyhow::bail!(
+                            "could not fill LOS pool after {cands} candidates — \
+                             radius too small for combined horizon?"
+                        );
+                    }
+                    let lat = (clat + (rng.next_f64() * 2.0 - 1.0) * spread_deg).clamp(-89.9, 89.9);
+                    let lng = clng + (rng.next_f64() * 2.0 - 1.0) * spread_deg
+                        / clat.to_radians().cos().abs().max(0.1);
+                    let d = haversine_km(clat, clng, lat, lng);
+                    if d <= combined_horizon_km && d > 0.5 {
+                        tgts.push((lat, lng));
+                    }
+                }
+                eprintln!(
+                    "LOS pool: {POOL} targets within {combined_horizon_km:.0} km horizon \
+                     ({cands} candidates sampled)"
+                );
+                (tgts, None)
+            }
+            BenchMode::Global => {
+                // Both observer and target are random; each pair is within combined horizon.
+                // All terrain is loaded so any land position is valid.
+                let spread_deg = combined_horizon_km / 111.0 * 1.1;
+                let mut obs  = Vec::with_capacity(POOL);
+                let mut tgts = Vec::with_capacity(POOL);
+                let mut cands = 0usize;
+                while tgts.len() < POOL {
+                    cands += 1;
+                    if cands > POOL * 20 {
+                        anyhow::bail!("could not fill global LOS pool after {cands} candidates");
+                    }
+                    let olat = rng.next_f64() * 160.0 - 80.0; // avoid poles
+                    let olng = rng.next_f64() * 360.0 - 180.0;
+                    let tlat = (olat + (rng.next_f64() * 2.0 - 1.0) * spread_deg).clamp(-89.9, 89.9);
+                    let tlng = olng + (rng.next_f64() * 2.0 - 1.0) * spread_deg
+                        / olat.to_radians().cos().abs().max(0.1);
+                    let d = haversine_km(olat, olng, tlat, tlng);
+                    if d <= combined_horizon_km && d > 0.5 {
+                        obs.push((olat, olng));
+                        tgts.push((tlat, tlng));
+                    }
+                }
+                eprintln!(
+                    "LOS pool: {POOL} random pairs within {combined_horizon_km:.0} km horizon \
+                     ({cands} candidates sampled)"
+                );
+                (tgts, Some(obs))
+            }
+        }
+    } else {
+        let pts = match mode {
+            BenchMode::Global => {
+                (0..POOL).map(|_| {
+                    let lat = rng.next_f64() * 180.0 - 90.0;
+                    let lng = rng.next_f64() * 360.0 - 180.0;
+                    (lat, lng)
+                }).collect()
+            }
+            BenchMode::Cached => {
+                let spread_deg = radius_km / 111.0 * 1.1;
+                (0..POOL).map(|_| {
+                    let lat = (clat + (rng.next_f64() * 2.0 - 1.0) * spread_deg).clamp(-89.9, 89.9);
+                    let lng = clng + (rng.next_f64() * 2.0 - 1.0) * spread_deg
+                        / clat.to_radians().cos().abs().max(0.1);
+                    (lat, lng)
+                }).collect()
+            }
+        };
+        (pts, None)
+    };
+
+    let pool_len = coords.len();
+
+    // -------------------------------------------------------------------------
+    // Ground proximity clutter — pre-computed synthetic terrain bonus.
+    //
+    // Compensates for sub-resolution features (vegetation, buildings) absent from
+    // the 30 m DEM that attenuate VHF near the ground.  Uses a simplified AGL
+    // estimate (assumes terrain = 0 at each endpoint) which is correct for
+    // high-altitude bench runs and a safe approximation for low-altitude testing.
+    // In production the caller should query actual terrain at the endpoints.
+    // -------------------------------------------------------------------------
+    let min_agl = observer_alt_m.min(target_alt_m);
+    let clutter_m = if ground_clutter > 0.0 && min_agl < clutter_agl {
+        ground_clutter * (1.0 - min_agl / clutter_agl).max(0.0)
+    } else {
+        0.0
+    };
+
+    // -------------------------------------------------------------------------
+    // Warmup
+    // -------------------------------------------------------------------------
+
+    let warmup_end = Instant::now() + Duration::from_secs_f64(warmup_s);
+    let mut idx = 0usize;
+    let mut warmup_count = 0u64;
+    while Instant::now() < warmup_end {
+        for i in 0..BATCH {
+            let j = (idx + i) % pool_len;
+            let (lat2, lng2) = coords[j];
+            if los {
+                let (olat, olng) = obs_pool.as_ref().map_or((clat, clng), |o| o[j]);
+                let d = haversine_km(olat, olng, lat2, lng2);
+                let _ = los_walk(&peak_fn, &elev_fn, olat, olng, observer_alt_m,
+                                 lat2, lng2, target_alt_m, d, detail_edge_km,
+                                 group_edge_km, max_steps, clutter_m);
+            } else {
+                let _ = elev_fn(lat2, lng2);
+            }
+        }
+        idx = (idx + BATCH) % pool_len;
+        warmup_count += BATCH as u64;
+    }
+    eprintln!("Warmup: {warmup_count} {}, discarded",
+        if los { "LOS traces" } else { "queries" });
+
+    // -------------------------------------------------------------------------
+    // Timed phase
+    // -------------------------------------------------------------------------
+
+    let mut batch_ns_per_q: Vec<f64> = Vec::with_capacity(100_000);
+    let deadline = Instant::now() + Duration::from_secs_f64(duration_s);
+    let timed_start = Instant::now();
+    let mut total_queries = 0u64;
+    let mut los_clear   = 0u64;
+    let mut los_blocked = 0u64;
+
+    while Instant::now() < deadline {
+        let t0 = Instant::now();
+        for i in 0..BATCH {
+            let j = (idx + i) % pool_len;
+            let (lat2, lng2) = coords[j];
+            if los {
+                let (olat, olng) = obs_pool.as_ref().map_or((clat, clng), |o| o[j]);
+                let d = haversine_km(olat, olng, lat2, lng2);
+                if los_walk(&peak_fn, &elev_fn, olat, olng, observer_alt_m,
+                            lat2, lng2, target_alt_m, d, detail_edge_km,
+                            group_edge_km, max_steps, clutter_m) {
+                    los_clear += 1;
+                } else {
+                    los_blocked += 1;
+                }
+            } else {
+                let _ = elev_fn(lat2, lng2);
+            }
+        }
+        let ns = t0.elapsed().as_nanos() as f64;
+        batch_ns_per_q.push(ns / BATCH as f64);
+        idx = (idx + BATCH) % pool_len;
+        total_queries += BATCH as u64;
+    }
+
+    let elapsed_s = timed_start.elapsed().as_secs_f64();
+    batch_ns_per_q.sort_by(f64::total_cmp);
+
+    let qps     = total_queries as f64 / elapsed_s;
+    let ns_mean = elapsed_s * 1e9 / total_queries as f64;
+    let p50     = percentile(&batch_ns_per_q, 50.0);
+    let p95     = percentile(&batch_ns_per_q, 95.0);
+    let p99     = percentile(&batch_ns_per_q, 99.0);
+    let p999    = percentile(&batch_ns_per_q, 99.9);
+
+    // -------------------------------------------------------------------------
+    // Print report
+    // -------------------------------------------------------------------------
+
+    println!();
+    println!("=== h3dem Benchmark ===");
+    println!("  DEM:      {}", dem_path.display());
+    println!("  Config:   {description}");
+    println!("  Duration: {elapsed_s:.1} s ({warmup_s:.1} s warmup, {duration_s:.1} s timed)");
+    println!();
+
+    if los {
+        let obs_horizon = radio_horizon_km(observer_alt_m);
+        let tgt_horizon = radio_horizon_km(target_alt_m);
+        let clear_pct   = los_clear   as f64 / total_queries as f64 * 100.0;
+        let blocked_pct = los_blocked as f64 / total_queries as f64 * 100.0;
+
+        let obs_label = if obs_pool.is_some() { "random (global)" } else { "fixed (cached)" };
+        let coarse_n = (combined_horizon_km / group_edge_km).ceil() as usize;
+        let fine_per_seg = (group_edge_km / detail_edge_km).ceil() as usize;
+        let fine_cap = if max_steps > 0 { fine_per_seg.min(max_steps) } else { fine_per_seg };
+        let max_steps_label = if max_steps > 0 && max_steps < fine_per_seg {
+            format!("{max_steps} fine steps/seg (natural {fine_per_seg}; coarser within blocked segments)")
+        } else {
+            format!("0 (unlimited; natural {fine_per_seg} fine steps/seg)")
+        };
+        let _ = fine_cap;
+        let clutter_label = if clutter_m > 0.0 {
+            format!("{clutter_m:.1} m (AGL {min_agl:.0} m < {clutter_agl:.0} m threshold)")
+        } else if ground_clutter > 0.0 {
+            format!("0 m (AGL {min_agl:.0} m ≥ {clutter_agl:.0} m threshold; no penalty)")
+        } else {
+            "disabled (--ground-clutter 0)".to_owned()
+        };
+        println!("  LOS Trace Benchmark  (all pairs are within combined radio horizon)");
+        println!("  Observer:  {observer_alt_m:.0} m AGL, {obs_label}  (horizon {obs_horizon:.0} km, k=4/3)");
+        println!("  Target:    {target_alt_m:.0} m AGL  (horizon {tgt_horizon:.0} km)");
+        println!("  Combined:  {combined_horizon_km:.0} km  --  all pool pairs require terrain walk");
+        println!("  Step:      coarse {group_edge_km:.0} km ({coarse_n} segs) → fine {detail_edge_km:.3} km per blocked seg");
+        println!("  Max steps: {max_steps_label}");
+        println!("  Clutter:   {clutter_label}");
+        println!("  Traces:    {total_queries}");
+        println!();
+        println!("  Throughput  (ns/trace includes early exit on terrain block)");
+        println!("  --------------------------------------------------");
+        println!("  {:>14}  LOS traces / sec", format_count(qps as u64));
+        println!("  {:>11.1} ns  mean per trace", ns_mean);
+        println!();
+        println!("  Percentiles (ns / trace, over {}-trace batches)", BATCH);
+        println!("  --------------------------------------------------");
+        println!("  p50   {:>8.1} ns", p50);
+        println!("  p95   {:>8.1} ns", p95);
+        println!("  p99   {:>8.1} ns", p99);
+        println!("  p99.9 {:>8.1} ns", p999);
+        println!();
+        println!("  Outcomes");
+        println!("  --------------------------------------------------");
+        println!("  terrain-blocked  {:>6.1}%", blocked_pct);
+        println!("  clear (full walk){:>6.1}%", clear_pct);
+        println!();
+
+        // K = simultaneous transmitters on the channel.
+        // Each of N receivers checks LOS to all K active transmitters.
+        // Transmitters do not compute LOS (receivers handle it).
+        //
+        // Server:   N * K * hz = qps  =>  N = qps / (K * hz)
+        // Client:   K * hz traces/sec while receiving; 0 while transmitting
+        //   CPU% = K * hz / qps * 100
+        //
+        // Brute-force reference (all transceivers check all others):
+        //   N*(N-1)/2 = qps/hz  =>  N = (1 + sqrt(1 + 8*qps/hz)) / 2
+        let all_pairs_n = |hz: f64| -> u64 {
+            ((1.0 + (1.0 + 8.0 * qps / hz).sqrt()) * 0.5) as u64
+        };
+        let kn_fleet = |k: u64, hz: f64| -> u64 { (qps / (k as f64 * hz)) as u64 };
+        let kn_cpu   = |k: u64, hz: f64| -> f64  { k as f64 * hz / qps * 100.0 };
+
+        println!("  Simultaneous-transmitter capacity  (K = nearest receivers per tx)");
+        println!("  On key-up the transmitter checks K nearest receivers; receivers are idle.");
+        println!("  M = max simultaneous transmitters one thread can sustain; fleet unlimited.");
+        println!("  +---------------+-------------------+-------------------+");
+        println!("  | Nearest rx (K)|       1 Hz        |       5 Hz        |");
+        println!("  |               |  M (sim. tx)  CPU |  M (sim. tx)  CPU |");
+        println!("  +---------------+-------------------+-------------------+");
+        for &k in &[1u64, 2, 3, 4, 6, 8] {
+            println!("  | {:>13} | {:>11}  {:>4.1}% | {:>11}  {:>4.1}% |",
+                k,
+                format_count(kn_fleet(k, 1.0)), kn_cpu(k, 1.0),
+                format_count(kn_fleet(k, 5.0)), kn_cpu(k, 5.0));
+        }
+        let ap1 = all_pairs_n(1.0);
+        let ap5 = all_pairs_n(5.0);
+        println!("  | all pairs     | {:>11}  {:>4.1}% | {:>11}  {:>4.1}% |",
+            format_count(ap1), ap1.saturating_sub(1) as f64 / qps * 100.0,
+            format_count(ap5), ap5.saturating_sub(1) as f64 * 5.0 / qps * 100.0);
+        println!("  +---------------+-------------------+-------------------+");
+        println!();
+        println!("  Note: measured on an idle desktop; competing workloads (flight sim,");
+        println!("  OS) may reduce throughput by 20-40%.");
+    } else {
+        // Raw elevation query benchmark.
+        // Compute indicative LOS capacity from raw throughput (worst-case, no early exit,
+        // no earth-bulge).  Use --los for a measured LOS figure.
+        let fl350_km    = radio_horizon_km(10_668.0); // FL350 with k=4/3
+        let fl600_km    = radio_horizon_km(18_288.0); // FL600 with k=4/3
+        let fl350_steps = (fl350_km / detail_edge_km).ceil() as u64;
+        let fl600_steps = (fl600_km / detail_edge_km).ceil() as u64;
+        let los350 = (qps / fl350_steps as f64) as u64;
+        let los600 = (qps / fl600_steps as f64) as u64;
+
+        println!("  Throughput");
+        println!("  --------------------------------------------------");
+        println!("  {:>16}  queries / sec", format_count(qps as u64));
+        println!("  {:>13.1} ns  mean per query", ns_mean);
+        println!();
+        println!("  Percentiles (ns / query, over {}-query batches)", BATCH);
+        println!("  --------------------------------------------------");
+        println!("  p50   {:>8.1} ns", p50);
+        println!("  p95   {:>8.1} ns", p95);
+        println!("  p99   {:>8.1} ns", p99);
+        println!("  p99.9 {:>8.1} ns", p999);
+        println!();
+        println!("  Indicative LOS capacity (upper bound: full trace, no early exit)");
+        println!("  Horizon: 4.12 x sqrt(h_m) km (k=4/3).  Step: {detail_edge_km:.3} km.");
+        println!("  --------------------------------------------------");
+        println!("  {:>14}  traces/sec  FL350 ({fl350_km:.0} km, {fl350_steps} steps)",
+            format_count(los350));
+        println!("  {:>14}  traces/sec  FL600 ({fl600_km:.0} km, {fl600_steps} steps)",
+            format_count(los600));
+        println!();
+        println!("  Run with --los for measured traces/sec with early terrain-block exit.");
+        println!();
+        println!("  Note: measured on an idle desktop CPU.  A flight simulator competing");
+        println!("  for L3 cache may reduce throughput by 20-40%.  A single-core VPS");
+        println!("  will show similar degradation.  In cached mode the loaded region");
+        println!("  typically fits in L3 (a few MB) even under concurrent workloads.");
+    }
+
+    Ok(())
+}
+
+
+fn format_count(n: u64) -> String {
+    // Group digits with underscores for readability: 1_234_567
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 { out.push('_'); }
+        out.push(c);
+    }
+    out.chars().rev().collect()
 }
